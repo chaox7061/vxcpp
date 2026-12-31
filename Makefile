@@ -8,6 +8,6 @@ mlkem_native.o: mlkem/mlkem_native.c
 main.o: main.cpp
 	$(CXX) $(CXXFLAGS) -I. -c $< -o $@
 vxcpp: main.o mlkem_native.o
-	$(CXX) $(CXXFLAGS) $^ -o $@ -lcrypto -lpthread
+	$(CXX) $(CXXFLAGS) $^ -o $@ -lnghttp2 -lcrypto -lpthread
 clean:
 	rm -f *.o vxcpp

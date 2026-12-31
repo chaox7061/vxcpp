@@ -1,11 +1,14 @@
 // vless-xhttp-cpp: C++ 原生 VLESS + XHTTP + VLESS Encryption 服务端核心
 // 适合 Cloudflare CDN 的模式: stream-up (需开 gRPC) + packet-up
-// 源站明文 HTTP/1.1 (Flexible + Origin Rules 回源), 不依赖 Xray。
+// 源站明文回源 (Flexible + Origin Rules), 不依赖 Xray。
+// 注意: CF 开 gRPC 后 stream-up POST 以 h2c (HTTP/2 明文) 回源,
+// GET/packet-up 以 HTTP/1.1 回源, 故同一端口双协议嗅探。
 // ML-KEM-768 使用 vendored mlkem-native (见 MLKEM-LICENSE), 其余密码学用 OpenSSL。
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <nghttp2/nghttp2.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <csignal>
@@ -1451,11 +1454,312 @@ static void serve_stream_up(int fd, HttpRequest &req, Session &session) {
     if (!io_err) send_all(fd, reinterpret_cast<const uint8_t *>("0\r\n\r\n"), 5);
 }
 
+// ---------- HTTP/2 cleartext (h2c) origin ----------
+// Cloudflare with gRPC enabled forwards stream-up POSTs to a Flexible
+// origin as h2c prior-knowledge (PRI * HTTP/2.0), not HTTP/1.1 chunked.
+// Without this, CF gets a 404 to the preface and the client times out.
+struct H2Stream {
+    std::string method, path, authority;
+    std::map<std::string, std::string> headers;
+    std::shared_ptr<Session> session;
+    enum Kind { NONE, STREAM_UP, PACKET_UP, GET_DOWN } kind = NONE;
+    bool dead = false;
+    bool responded = false;
+    bool finished = false;
+    uint64_t seq = 0;
+    Bytes packet;
+    Bytes down_buf;
+    size_t down_off = 0;
+};
+struct H2Conn {
+    std::map<int32_t, std::shared_ptr<H2Stream>> streams;
+};
+// value must outlive the submit call: pass string literals or c_str() of
+// a live std::string, never a temporary (dangling nv corrupts headers)
+static nghttp2_nv h2_nv(const char *name, const char *value) {
+    return {(uint8_t *)name, (uint8_t *)value, std::strlen(name),
+            std::strlen(value), NGHTTP2_NV_FLAG_NONE};
+}
+static void h2_respond(nghttp2_session *sess, int32_t sid, int code,
+                       const std::string &content_type, bool end_stream) {
+    std::string pad(100 + rand_bytes(2)[0] % 900, 'X');
+    std::string status = std::to_string(code);
+    std::vector<nghttp2_nv> nva;
+    nva.push_back(h2_nv(":status", status.c_str()));
+    if (!content_type.empty())
+        nva.push_back(h2_nv("content-type", content_type.c_str()));
+    nva.push_back(h2_nv("x-padding", pad.c_str()));
+    nva.push_back(h2_nv("x-accel-buffering", "no"));
+    nva.push_back(h2_nv("cache-control", "no-store"));
+    nva.push_back(h2_nv("access-control-allow-origin", "*"));
+    nghttp2_submit_headers(sess,
+                           end_stream ? NGHTTP2_FLAG_END_STREAM
+                                      : NGHTTP2_FLAG_NONE,
+                           sid, nullptr, nva.data(), nva.size(), nullptr);
+}
+static ssize_t h2_down_read(nghttp2_session *, int32_t, uint8_t *buf,
+                            size_t length, uint32_t *data_flags,
+                            nghttp2_data_source *source, void *) {
+    auto *st = static_cast<H2Stream *>(source->ptr);
+    if (st->down_off >= st->down_buf.size()) {
+        st->down_buf.assign(32768, 0);
+        size_t n = st->session->down.read_some(st->down_buf.data(), 32768, 10);
+        if (n == 0) {
+            st->down_buf.clear();
+            st->down_off = 0;
+            if (st->session->down.drained()) {
+                *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+                return 0;
+            }
+            return NGHTTP2_ERR_DEFERRED;
+        }
+        st->down_buf.resize(n);
+        st->down_off = 0;
+    }
+    size_t n = std::min(length, st->down_buf.size() - st->down_off);
+    std::memcpy(buf, st->down_buf.data() + st->down_off, n);
+    st->down_off += n;
+    return static_cast<ssize_t>(n);
+}
+static int h2_on_begin_headers(nghttp2_session *sess,
+                               const nghttp2_frame *frame, void *user_data) {
+    if (frame->hd.type != NGHTTP2_HEADERS ||
+        frame->headers.cat != NGHTTP2_HCAT_REQUEST)
+        return 0;
+    auto *conn = static_cast<H2Conn *>(user_data);
+    auto st = std::make_shared<H2Stream>();
+    conn->streams[frame->hd.stream_id] = st;
+    nghttp2_session_set_stream_user_data(sess, frame->hd.stream_id, st.get());
+    return 0;
+}
+static int h2_on_header(nghttp2_session *, const nghttp2_frame *frame,
+                        const uint8_t *name, size_t namelen,
+                        const uint8_t *value, size_t valuelen, uint8_t,
+                        void *user_data) {
+    auto *conn = static_cast<H2Conn *>(user_data);
+    auto it = conn->streams.find(frame->hd.stream_id);
+    if (it == conn->streams.end()) return 0;
+    auto &st = it->second;
+    if (valuelen > 16384 || st->headers.size() > 64) { st->dead = true; return 0; }
+    std::string n(reinterpret_cast<const char *>(name), namelen);
+    std::string v(reinterpret_cast<const char *>(value), valuelen);
+    if (n == ":method") st->method = v;
+    else if (n == ":path") st->path = v;
+    else if (n == ":authority") st->authority = v;
+    else if (!n.empty() && n[0] != ':') st->headers[lower(n)] = v;
+    return 0;
+}
+static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st) {
+    auto fail = [&](int code) {
+        st.dead = true;
+        st.responded = true;
+        h2_respond(sess, sid, code, "", true);
+    };
+    if (st.dead) return fail(400);
+    if (!CFG.host.empty()) {
+        std::string host = st.authority;
+        size_t colon = host.rfind(':');
+        if (colon != std::string::npos) host = host.substr(0, colon);
+        if (lower(host) != lower(CFG.host)) return fail(404);
+    }
+    std::string path = st.path, query;
+    size_t q = path.find('?');
+    if (q != std::string::npos) {
+        query = path.substr(q + 1);
+        path = path.substr(0, q);
+    }
+    std::string prefix = CFG.path + "/";
+    if (path.rfind(prefix, 0) != 0) return fail(404);
+    HttpRequest req;
+    req.headers = st.headers;
+    req.query = query;
+    if (!valid_padding(req)) return fail(400);
+    std::string rest = path.substr(prefix.size());
+    std::string session_id = rest, seq_str;
+    size_t slash = rest.find('/');
+    if (slash != std::string::npos) {
+        session_id = rest.substr(0, slash);
+        seq_str = rest.substr(slash + 1);
+    }
+    if (session_id.size() > 128) return fail(414);
+    if (session_id.empty()) return fail(400);
+    st.session = upsert_session(session_id);
+    if (!st.session) return fail(503);
+    if (st.method == "GET" && seq_str.empty()) {
+        bool expected = false;
+        if (!st.session->get_bound.compare_exchange_strong(expected, true))
+            return fail(403);
+        st.kind = H2Stream::GET_DOWN;
+        st.responded = true;
+        h2_respond(sess, sid, 200, "text/event-stream", false);
+        nghttp2_data_provider prd;
+        prd.source.ptr = &st;
+        prd.read_callback = h2_down_read;
+        nghttp2_submit_data(sess, NGHTTP2_FLAG_NONE, sid, &prd);
+        return;
+    }
+    if (st.method != "POST" && st.method != "PUT" && st.method != "PATCH")
+        return fail(405);
+    if (seq_str.empty()) {  // stream-up: reply headers now, body streams in
+        if (st.session->stream_post_bound.exchange(true)) return fail(409);
+        st.kind = H2Stream::STREAM_UP;
+        st.responded = true;
+        h2_respond(sess, sid, 200, "application/grpc", false);
+        return;
+    }
+    bool seq_ok = seq_str.size() <= 19;
+    for (char c : seq_str)
+        if (!std::isdigit((unsigned char)c)) seq_ok = false;
+    if (!seq_ok) return fail(400);
+    st.seq = std::strtoull(seq_str.c_str(), nullptr, 10);
+    st.kind = H2Stream::PACKET_UP;
+}
+static void h2_finish(nghttp2_session *sess, int32_t sid, H2Stream &st) {
+    if (st.dead || st.finished) return;
+    st.finished = true;
+    if (st.kind == H2Stream::STREAM_UP) {
+        st.session->up.close();
+        nghttp2_nv trailer[] = {h2_nv("grpc-status", "0")};
+        nghttp2_submit_trailer(sess, sid, trailer, 1);
+    } else if (st.kind == H2Stream::PACKET_UP) {
+        st.session->push_packet(st.seq, st.packet);
+        st.responded = true;
+        h2_respond(sess, sid, 200, "", true);
+    }
+}
+static int h2_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
+                            void *user_data) {
+    auto *conn = static_cast<H2Conn *>(user_data);
+    auto it = conn->streams.find(frame->hd.stream_id);
+    if (it == conn->streams.end()) return 0;
+    auto &st = *it->second;
+    if (frame->hd.type == NGHTTP2_HEADERS &&
+        (frame->hd.flags & NGHTTP2_FLAG_END_HEADERS) && !st.responded &&
+        st.kind == H2Stream::NONE)
+        h2_validate(sess, frame->hd.stream_id, st);
+    if ((frame->hd.type == NGHTTP2_HEADERS ||
+         frame->hd.type == NGHTTP2_DATA) &&
+        (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
+        h2_finish(sess, frame->hd.stream_id, st);
+    return 0;
+}
+static int h2_on_data_chunk(nghttp2_session *sess, uint8_t, int32_t sid,
+                            const uint8_t *data, size_t len, void *user_data) {
+    auto *conn = static_cast<H2Conn *>(user_data);
+    auto it = conn->streams.find(sid);
+    if (it == conn->streams.end()) return 0;
+    auto &st = *it->second;
+    if (st.dead || !st.session) return 0;
+    st.session->touch();
+    if (st.kind == H2Stream::STREAM_UP) {
+        if (!st.session->up.push(data, len)) {
+            st.dead = true;
+            nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, sid,
+                                      NGHTTP2_CANCEL);
+        }
+    } else if (st.kind == H2Stream::PACKET_UP) {
+        if (st.packet.size() + len > 1000000) {
+            st.dead = true;
+            nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, sid,
+                                      NGHTTP2_CANCEL);
+            return 0;
+        }
+        st.packet.insert(st.packet.end(), data, data + len);
+    }
+    return 0;
+}
+static int h2_on_stream_close(nghttp2_session *, int32_t sid, uint32_t,
+                              void *user_data) {
+    auto *conn = static_cast<H2Conn *>(user_data);
+    auto it = conn->streams.find(sid);
+    if (it != conn->streams.end()) {
+        auto &st = *it->second;
+        if (st.kind == H2Stream::STREAM_UP && st.session)
+            st.session->up.close();
+        if (st.kind == H2Stream::GET_DOWN && st.session)
+            st.session->up.close();
+        conn->streams.erase(it);
+    }
+    return 0;
+}
+static void serve_h2c(int fd) {
+    nghttp2_session_callbacks *cb = nullptr;
+    if (nghttp2_session_callbacks_new(&cb) != 0) return;
+    nghttp2_session_callbacks_set_on_begin_headers_callback(
+        cb, h2_on_begin_headers);
+    nghttp2_session_callbacks_set_on_header_callback(cb, h2_on_header);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(cb, h2_on_frame_recv);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(
+        cb, h2_on_data_chunk);
+    nghttp2_session_callbacks_set_on_stream_close_callback(
+        cb, h2_on_stream_close);
+    H2Conn conn;
+    nghttp2_session *sess = nullptr;
+    int rc = nghttp2_session_server_new(&sess, cb, &conn);
+    nghttp2_session_callbacks_del(cb);
+    if (rc != 0) return;
+    nghttp2_settings_entry iv[] = {
+        {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 128},
+        {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20},
+    };
+    nghttp2_submit_settings(sess, NGHTTP2_FLAG_NONE, iv, 2);
+    nghttp2_session_set_local_window_size(sess, NGHTTP2_FLAG_NONE, 0, 4 << 20);
+    auto flush = [&]() -> bool {
+        for (;;) {
+            const uint8_t *out = nullptr;
+            ssize_t n = nghttp2_session_mem_send(sess, &out);
+            if (n < 0) return false;
+            if (n == 0) return true;
+            if (!send_all(fd, out, static_cast<size_t>(n))) return false;
+        }
+    };
+    int64_t last_recv = std::time(nullptr);
+    std::vector<uint8_t> buf(65536);
+    while (nghttp2_session_want_read(sess) ||
+           nghttp2_session_want_write(sess)) {
+        if (!flush()) break;
+        if (std::time(nullptr) - last_recv > 180) break;
+        pollfd p{fd, POLLIN, 0};
+        int r = poll(&p, 1, 200);
+        if (r < 0 && errno == EINTR) continue;
+        if (r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = recv(fd, buf.data(), buf.size(), 0);
+            if (n <= 0) break;
+            last_recv = std::time(nullptr);
+            if (nghttp2_session_mem_recv(sess, buf.data(),
+                                         static_cast<size_t>(n)) < 0)
+                break;
+        }
+        for (auto &[sid, st] : conn.streams)
+            if (st->kind == H2Stream::GET_DOWN && !st->dead)
+                nghttp2_session_resume_data(sess, sid);
+    }
+    flush();
+    nghttp2_session_del(sess);
+}
+
 static std::atomic<int> g_conns{0};
 static constexpr int kMaxConns = 8192;
 static void handle_conn(int fd) {
     timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    {  // h2c prior-knowledge sniff (CF gRPC origin leg)
+        static const char kPreface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        char peek[24];
+        for (int i = 0; i < 20; i++) {
+            ssize_t n = recv(fd, peek, sizeof(peek), MSG_PEEK);
+            if (n <= 0) break;
+            size_t m = std::min<size_t>(static_cast<size_t>(n), 24);
+            if (std::memcmp(peek, kPreface, m) != 0) break;
+            if (n >= 24) {
+                serve_h2c(fd);
+                close(fd);
+                return;
+            }
+            pollfd p{fd, POLLIN, 0};
+            if (poll(&p, 1, 100) <= 0) break;
+        }
+    }
     std::string initial;
     while (true) {
     HttpRequest req;

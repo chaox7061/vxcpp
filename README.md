@@ -2,12 +2,12 @@
 
 C++ 原生 VLESS + XHTTP + VLESS Encryption 服务端核心，不依赖 Xray。
 适合 Cloudflare CDN 的模式：**stream-up + packet-up**（stream-up 需区域开启 gRPC），
-源站明文 HTTP/1.1 回源（Flexible + Origin Rules），与原脚本架构一致。
+源站明文回源（Flexible + Origin Rules）：packet-up 走 HTTP/1.1，stream-up 经 CF 以 h2c（明文 HTTP/2）回源，服务端双协议同端口，与原脚本架构一致。
 不做 stream-one。
 
 ## 构建
 
-依赖：g++ (C++17)、OpenSSL 开发库（`libssl-dev`）。ML-KEM-768 用 vendored
+依赖：g++ (C++17)、OpenSSL 开发库（`libssl-dev`）、nghttp2 开发库（`libnghttp2-dev`，h2c 回源）。ML-KEM-768 用 vendored
 [mlkem-native](https://github.com/pq-code-package/mlkem-native)（`mlkem/`，许可证见 MLKEM-LICENSE）。
 
 ```sh
@@ -34,7 +34,7 @@ Cloudflare 侧设置与原脚本一致：专用子域名、Flexible、Origin Rul
 ## 一键安装（Debian/Ubuntu + systemd）
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/chaox7061/vxcpp/v1.2/scripts/vxcpp.sh -o vxcpp.sh
+curl -fsSL https://raw.githubusercontent.com/chaox7061/vxcpp/v1.3/scripts/vxcpp.sh -o vxcpp.sh
 sh vxcpp.sh example.com [端口，默认 18083]
 ```
 
