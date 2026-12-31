@@ -1,5 +1,5 @@
 // vless-xhttp-cpp: C++ 原生 VLESS + XHTTP + VLESS Encryption 服务端核心
-// 仅保留适合 Cloudflare CDN 的模式: packet-up (stream-up 经 CDN 不可用, 已移除)
+// 适合 Cloudflare CDN 的模式: stream-up (需开 gRPC) + packet-up
 // 源站明文 HTTP/1.1 (Flexible + Origin Rules 回源), 不依赖 Xray。
 // ML-KEM-768 使用 vendored mlkem-native (见 MLKEM-LICENSE), 其余密码学用 OpenSSL。
 #include <arpa/inet.h>
@@ -11,6 +11,7 @@
 #include <csignal>
 #include <cerrno>
 #include <fstream>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -234,110 +235,92 @@ static Bytes sum256(const Bytes &data) {
 }  // namespace blake3
 
 // ---------- AEAD (AES-256-GCM / ChaCha20-Poly1305) ----------
+using CipherCtx = std::shared_ptr<EVP_CIPHER_CTX>;
+static CipherCtx new_cipher_ctx() {
+    return CipherCtx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+}
 struct Aead {
     bool use_aes = true;
-    Bytes key;              // 32
-    uint8_t nonce[12] = {}; // counter, big-endian increment before use
+    Bytes key;                // 32
+    uint8_t nonce[12] = {};   // counter, big-endian increment before use
+    CipherCtx enc, dec;       // key schedule reused across records
     void init(const Bytes &ctx, const Bytes &united_key, bool aes) {
         use_aes = aes;
         key = blake3::derive_key(to_str(ctx), united_key, 32);
         std::memset(nonce, 0, sizeof(nonce));
+        enc.reset();
+        dec.reset();
     }
-    Bytes next_nonce() {
+    void next_nonce() {
         for (int i = 11; i >= 0; i--)
             if (++nonce[i] != 0) break;
-        return Bytes(nonce, nonce + 12);
     }
     bool nonce_is_max() const {
         for (int i = 0; i < 12; i++)
             if (nonce[i] != 255) return false;
         return true;
     }
-    // seal/open with explicit nonce (12B) or counter nonce when empty
-    Bytes seal(const Bytes &pt, const Bytes &aad, Bytes nonce_in = {}) {
-        Bytes n = nonce_in.empty() ? next_nonce() : nonce_in;
+    bool prepare(CipherCtx &c, int encrypt) {
+        if (c) return true;
+        c = new_cipher_ctx();
         const EVP_CIPHER *cipher =
             use_aes ? EVP_aes_256_gcm() : EVP_chacha20_poly1305();
-        EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
+        return c &&
+               EVP_CipherInit_ex(c.get(), cipher, nullptr, nullptr, nullptr, encrypt) == 1 &&
+               EVP_CIPHER_CTX_ctrl(c.get(), EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr) == 1 &&
+               EVP_CipherInit_ex(c.get(), nullptr, nullptr, key.data(), nullptr, encrypt) == 1;
+    }
+    // out must hold n + 16 bytes; iv == nullptr uses the counter nonce
+    bool seal_to(uint8_t *out, const uint8_t *pt, size_t n, const uint8_t *aad,
+                 size_t aad_len, const uint8_t *iv = nullptr) {
+        if (!iv) { next_nonce(); iv = nonce; }
+        int len = 0, flen = 0;
+        return prepare(enc, 1) &&
+               EVP_EncryptInit_ex(enc.get(), nullptr, nullptr, nullptr, iv) == 1 &&
+               (!aad_len || EVP_EncryptUpdate(enc.get(), nullptr, &len, aad,
+                                              static_cast<int>(aad_len)) == 1) &&
+               EVP_EncryptUpdate(enc.get(), out, &len, pt, static_cast<int>(n)) == 1 &&
+               EVP_EncryptFinal_ex(enc.get(), out + len, &flen) == 1 &&
+               EVP_CIPHER_CTX_ctrl(enc.get(), EVP_CTRL_AEAD_GET_TAG, 16, out + n) == 1;
+    }
+    Bytes seal(const Bytes &pt, const Bytes &aad, const Bytes &iv = {}) {
         Bytes out(pt.size() + 16);
-        int len = 0;
-        EVP_EncryptInit_ex(c, cipher, nullptr, nullptr, nullptr);
-        EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr);
-        EVP_EncryptInit_ex(c, nullptr, nullptr, key.data(), n.data());
-        if (!aad.empty())
-            EVP_EncryptUpdate(c, nullptr, &len, aad.data(),
-                              static_cast<int>(aad.size()));
-        EVP_EncryptUpdate(c, out.data(), &len, pt.data(),
-                          static_cast<int>(pt.size()));
-        int flen = 0;
-        EVP_EncryptFinal_ex(c, out.data() + len, &flen);
-        EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, 16, out.data() + pt.size());
-        EVP_CIPHER_CTX_free(c);
+        if (!seal_to(out.data(), pt.data(), pt.size(), aad.data(), aad.size(),
+                     iv.empty() ? nullptr : iv.data()))
+            out.clear();
         return out;
     }
-    bool open(const Bytes &ct, const Bytes &aad, Bytes &pt, Bytes nonce_in = {}) {
+    bool open(const Bytes &ct, const Bytes &aad, Bytes &pt) {
         if (ct.size() < 16) return false;
-        Bytes n = nonce_in.empty() ? next_nonce() : nonce_in;
-        const EVP_CIPHER *cipher =
-            use_aes ? EVP_aes_256_gcm() : EVP_chacha20_poly1305();
-        EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new();
-        pt.assign(ct.size() - 16, 0);
-        int len = 0;
-        bool ok = EVP_DecryptInit_ex(c, cipher, nullptr, nullptr, nullptr) == 1;
-        EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_IVLEN, 12, nullptr);
-        ok = ok && EVP_DecryptInit_ex(c, nullptr, nullptr, key.data(), n.data()) == 1;
-        if (ok && !aad.empty())
-            ok = EVP_DecryptUpdate(c, nullptr, &len, aad.data(),
-                                   static_cast<int>(aad.size())) == 1;
-        ok = ok && EVP_DecryptUpdate(c, pt.data(), &len, ct.data(),
-                                     static_cast<int>(ct.size() - 16)) == 1;
-        EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG, 16,
-                            const_cast<uint8_t *>(ct.data() + ct.size() - 16));
-        int flen = 0;
-        ok = ok && EVP_DecryptFinal_ex(c, pt.data() + len, &flen) == 1;
-        EVP_CIPHER_CTX_free(c);
-        return ok;
+        next_nonce();
+        pt.resize(ct.size() - 16);
+        uint8_t dummy[16];
+        uint8_t *dst = pt.empty() ? dummy : pt.data();
+        int len = 0, flen = 0;
+        return prepare(dec, 0) &&
+               EVP_DecryptInit_ex(dec.get(), nullptr, nullptr, nullptr, nonce) == 1 &&
+               (aad.empty() || EVP_DecryptUpdate(dec.get(), nullptr, &len, aad.data(),
+                                                 static_cast<int>(aad.size())) == 1) &&
+               EVP_DecryptUpdate(dec.get(), dst, &len, ct.data(),
+                                 static_cast<int>(pt.size())) == 1 &&
+               EVP_CIPHER_CTX_ctrl(dec.get(), EVP_CTRL_AEAD_SET_TAG, 16,
+                                   const_cast<uint8_t *>(ct.data() + pt.size())) == 1 &&
+               EVP_DecryptFinal_ex(dec.get(), dst + len, &flen) == 1;
     }
 };
 static const Bytes MAX_NONCE(12, 255);
 
 // AES-256-CTR stream for xor modes: key = BLAKE3-derive("VLESS", key)
 struct CtrStream {
-    Bytes key, iv;
-    uint64_t counter = 0;
-    Bytes keystream;
-    size_t pos = 0;
-    void init(const Bytes &k, const Bytes &iv_in) {
-        key = blake3::derive_key("VLESS", k, 32);
-        iv = iv_in;
-        counter = 0;
-        keystream.clear();
-        pos = 0;
+    CipherCtx ctx;
+    void init(const Bytes &k, const Bytes &iv) {
+        Bytes key = blake3::derive_key("VLESS", k, 32);
+        ctx = new_cipher_ctx();
+        EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_ctr(), nullptr, key.data(), iv.data());
     }
     void xor_apply(uint8_t *data, size_t len) {
-        for (size_t i = 0; i < len; i++) {
-            if (pos >= keystream.size()) {
-                Bytes block = iv;
-                uint64_t c = counter++;
-                // 128-bit big-endian add of counter to iv
-                uint64_t carry = c;
-                for (int j = 15; j >= 0 && carry; j--) {
-                    uint64_t v = block[j] + (carry & 255);
-                    block[j] = static_cast<uint8_t>(v);
-                    carry = (carry >> 8) + (v >> 8);
-                }
-                keystream.assign(16, 0);
-                EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-                int l = 0;
-                EVP_EncryptInit_ex(ctx, EVP_aes_256_ecb(), nullptr, key.data(),
-                                   nullptr);
-                EVP_CIPHER_CTX_set_padding(ctx, 0);
-                EVP_EncryptUpdate(ctx, keystream.data(), &l, block.data(), 16);
-                EVP_CIPHER_CTX_free(ctx);
-                pos = 0;
-            }
-            data[i] ^= keystream[pos++];
-        }
+        int l = 0;
+        if (len) EVP_EncryptUpdate(ctx.get(), data, &l, data, static_cast<int>(len));
     }
 };
 
@@ -375,24 +358,30 @@ struct ByteQueue {
     std::mutex mu;
     std::condition_variable cv;
     std::condition_variable cv_space;
-    std::deque<uint8_t> buf;
+    std::deque<Bytes> chunks;
+    size_t head = 0, total = 0;
     bool closed = false;
     static constexpr size_t kCap = 8 * 1024 * 1024;  // backpressure bound
-    void push(const uint8_t *data, size_t len) {
+    // false = queue closed, data dropped
+    bool push(const uint8_t *data, size_t len) {
         size_t off = 0;
         while (off < len) {
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                cv_space.wait(lk, [&] { return closed || buf.size() < kCap; });
-                if (closed) return;
-                size_t take = std::min(len - off, kCap - buf.size());
-                buf.insert(buf.end(), data + off, data + off + take);
-                off += take;
-            }
+            std::unique_lock<std::mutex> lk(mu);
+            cv_space.wait(lk, [&] { return closed || total < kCap; });
+            if (closed) return false;
+            size_t take = std::min({len - off, kCap - total, size_t(65536)});
+            if (!chunks.empty() && chunks.back().size() + take <= 65536)
+                chunks.back().insert(chunks.back().end(), data + off, data + off + take);
+            else
+                chunks.emplace_back(data + off, data + off + take);
+            off += take;
+            total += take;
+            lk.unlock();
             cv.notify_all();
         }
+        return true;
     }
-    void push(const Bytes &b) { push(b.data(), b.size()); }
+    bool push(const Bytes &b) { return push(b.data(), b.size()); }
     void close() {
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -401,21 +390,37 @@ struct ByteQueue {
         cv.notify_all();
         cv_space.notify_all();
     }
-    // returns bytes read (0 = EOF/closed and empty)
+    bool is_closed() {
+        std::lock_guard<std::mutex> lk(mu);
+        return closed;
+    }
+    bool drained() {
+        std::lock_guard<std::mutex> lk(mu);
+        return closed && total == 0;
+    }
+    // returns bytes read (0 = closed and empty, or timeout)
     size_t read_some(uint8_t *out, size_t max_len, int timeout_ms = -1) {
         std::unique_lock<std::mutex> lk(mu);
-        auto ready = [&] { return !buf.empty() || closed; };
+        auto ready = [&] { return total > 0 || closed; };
         if (timeout_ms < 0) cv.wait(lk, ready);
         else if (!cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready))
             return 0;
-        size_t n = std::min(max_len, buf.size());
-        for (size_t i = 0; i < n; i++) {
-            out[i] = buf.front();
-            buf.pop_front();
+        size_t got = 0;
+        while (got < max_len && !chunks.empty()) {
+            Bytes &front = chunks.front();
+            size_t n = std::min(max_len - got, front.size() - head);
+            std::memcpy(out + got, front.data() + head, n);
+            got += n;
+            head += n;
+            if (head == front.size()) {
+                chunks.pop_front();
+                head = 0;
+            }
         }
+        total -= got;
         lk.unlock();
-        if (n) cv_space.notify_all();
-        return n;
+        if (got) cv_space.notify_all();
+        return got;
     }
     bool read_exact(uint8_t *out, size_t len) {
         size_t got = 0;
@@ -432,7 +437,7 @@ struct ByteQueue {
     }
     size_t size() {
         std::lock_guard<std::mutex> lk(mu);
-        return buf.size();
+        return total;
     }
 };
 
@@ -534,6 +539,23 @@ struct TicketSession {
 };
 static std::mutex g_ticket_mu;
 static std::map<Bytes, TicketSession> g_tickets;
+static void store_ticket(const Bytes &ticket, const Bytes &pfs_key) {
+    static int64_t last_sweep = 0;
+    std::lock_guard<std::mutex> lk(g_ticket_mu);
+    int64_t now = std::time(nullptr);
+    if (now - last_sweep >= 30) {
+        last_sweep = now;
+        for (auto it = g_tickets.begin(); it != g_tickets.end();)
+            if (it->second.expire < now) it = g_tickets.erase(it);
+            else ++it;
+    }
+    // full: evict one (keys are random); its owner just falls back to 1-RTT
+    if (g_tickets.size() >= 16384) g_tickets.erase(g_tickets.begin());
+    TicketSession &ts = g_tickets[ticket];
+    ts.pfs_key = pfs_key;
+    ts.expire = now + std::max(CFG.seconds_from, CFG.seconds_to) + 120;
+}
+
 
 // ---------- encrypted stream over ByteQueues ----------
 struct EncStream {
@@ -804,18 +826,7 @@ static bool enc_handshake(EncStream &s) {
                   rand_bytes(2)[0] % (CFG.seconds_to - CFG.seconds_from + 1);
     ticket[0] = static_cast<uint8_t>(seconds >> 8);
     ticket[1] = static_cast<uint8_t>(seconds);
-    if (seconds > 0) {
-        std::lock_guard<std::mutex> lk(g_ticket_mu);
-        int64_t now = std::time(nullptr);
-        // opportunistic cleanup
-        for (auto it = g_tickets.begin(); it != g_tickets.end();)
-            if (it->second.expire < now) it = g_tickets.erase(it);
-            else ++it;
-        TicketSession ts;
-        ts.pfs_key = pfs_key;
-        ts.expire = now + std::max(CFG.seconds_from, CFG.seconds_to) + 120;
-        if (g_tickets.size() < 8192) g_tickets[ticket] = ts;
-    }
+    if (seconds > 0) store_ticket(ticket, pfs_key);
     // server hello: nfs-sealed pfs_public || aead-sealed ticket || padding
     int pad_len = 111 + (rand_bytes(2)[0] % 1000);
     Bytes hello;
@@ -858,41 +869,38 @@ static bool enc_handshake(EncStream &s) {
 // ---------- plain stream adapter (decryption=none) ----------
 struct PlainStream {
     ByteQueue *up, *down;
-    bool write_plain(const uint8_t *d, size_t n) { down->push(d, n); return true; }
-    bool write_plain(const Bytes &b) { down->push(b); return true; }
+    bool write_plain(const uint8_t *d, size_t n) { return down->push(d, n); }
+    bool write_plain(const Bytes &b) { return down->push(b); }
     size_t read_plain(uint8_t *out, size_t n) { return up->read_some(out, n); }
     bool read_plain_exact(uint8_t *out, size_t n) { return up->read_exact(out, n); }
 };
 
+// ---------- outbound ----------
+static bool is_private_v4(uint32_t ip) {
+    uint8_t a = ip >> 24, b = (ip >> 16) & 255, c = (ip >> 8) & 255;
+    return a == 10 || a == 127 || a == 0 || (a == 172 && b >= 16 && b <= 31) ||
+           (a == 192 && b == 168) || (a == 192 && b == 0 && c == 0) ||
+           (a == 198 && (b == 18 || b == 19)) || (a == 169 && b == 254) ||
+           (a == 100 && b >= 64 && b <= 127) || a >= 224;
+}
+static uint32_t be32(const uint8_t *p) {
+    return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
 static bool is_private_ip(const sockaddr *sa) {
     if (CFG.allow_private) return false;
-    if (sa->sa_family == AF_INET) {
-        uint32_t ip = ntohl(reinterpret_cast<const sockaddr_in *>(sa)->sin_addr.s_addr);
-        uint8_t a = ip >> 24, b = (ip >> 16) & 255;
-        return a == 10 || a == 127 || a == 0 ||
-               (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
-               (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127) ||
-               a >= 224;
-    }
-    if (sa->sa_family == AF_INET6) {
-        const uint8_t *p =
-            reinterpret_cast<const sockaddr_in6 *>(sa)->sin6_addr.s6_addr;
-        bool loop = true;
-        for (int i = 0; i < 15; i++) if (p[i]) loop = false;
-        if (loop && p[15] <= 1) return true;  // :: and ::1
-        // IPv4-mapped ::ffff:a.b.c.d -> apply IPv4 rules
-        bool mapped = true;
-        for (int i = 0; i < 10; i++) if (p[i]) mapped = false;
-        if (mapped && p[10] == 0xff && p[11] == 0xff) {
-            uint8_t a = p[12], b = p[13];
-            return a == 10 || a == 127 || a == 0 ||
-                   (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
-                   (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127) ||
-                   a >= 224;
-        }
-        return p[0] == 0xfe || (p[0] & 0xfe) == 0xfc || p[0] == 0xff;
-    }
-    return true;
+    if (sa->sa_family == AF_INET)
+        return is_private_v4(
+            ntohl(reinterpret_cast<const sockaddr_in *>(sa)->sin_addr.s_addr));
+    if (sa->sa_family != AF_INET6) return true;
+    const uint8_t *p = reinterpret_cast<const sockaddr_in6 *>(sa)->sin6_addr.s6_addr;
+    static const uint8_t zero[12] = {};
+    static const uint8_t mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    static const uint8_t nat64[12] = {0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (!std::memcmp(p, zero, 12)) return true;  // ::, ::1, v4-compatible
+    if (!std::memcmp(p, mapped, 12) || !std::memcmp(p, nat64, 12))
+        return is_private_v4(be32(p + 12));
+    if (p[0] == 0x20 && p[1] == 0x02) return is_private_v4(be32(p + 2));  // 6to4
+    return (p[0] == 0xfe && (p[1] & 0x80)) || (p[0] & 0xfe) == 0xfc || p[0] == 0xff;
 }
 static int dial_tcp(const std::string &host, int port) {
     addrinfo hints{}, *res = nullptr;
@@ -930,9 +938,66 @@ static bool send_all(int fd, const uint8_t *d, size_t n) {
     return true;
 }
 
-struct Session;
-static void session_set_target(Session &s, int fd);
-static void session_touch(Session &s);
+// ---------- XHTTP session state (packet-up only) ----------
+struct Session {
+    ByteQueue up, down;
+    std::atomic<bool> get_bound{false};
+    std::atomic<bool> stream_post_bound{false};
+    std::atomic<bool> authed{false};
+    std::atomic<int64_t> last_activity{std::time(nullptr)};
+    const int64_t created = std::time(nullptr);
+    std::mutex mu;       // reorder buffer
+    std::mutex drain_mu; // serializes in-order push to up queue
+    std::map<uint64_t, Bytes> reorder;
+    size_t reorder_bytes = 0;
+    uint64_t next_seq = 0;
+    std::mutex fd_mu;  // outbound sockets, so abort() never hits a reused fd
+    std::set<int> target_fds;
+
+    void touch() { last_activity = std::time(nullptr); }
+    void add_target(int fd) {
+        std::lock_guard<std::mutex> lk(fd_mu);
+        target_fds.insert(fd);
+        if (down.is_closed()) shutdown(fd, SHUT_RDWR);
+    }
+    void close_target(int fd) {
+        if (fd < 0) return;
+        std::lock_guard<std::mutex> lk(fd_mu);
+        target_fds.erase(fd);
+        close(fd);
+    }
+    void abort() {
+        up.close();
+        down.close();
+        std::lock_guard<std::mutex> lk(fd_mu);
+        for (int fd : target_fds) shutdown(fd, SHUT_RDWR);
+    }
+    void push_packet(uint64_t seq, const Bytes &payload) {
+        std::vector<Bytes> ready;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            touch();
+            if (seq < next_seq || seq > next_seq + 1024 || reorder.count(seq))
+                return;
+            if (reorder.size() > 1024 ||
+                reorder_bytes + payload.size() > 32 * 1024 * 1024)
+                return;  // bound buffered posts (packet-up OOM guard)
+            reorder_bytes += payload.size();
+            reorder[seq] = payload;
+            while (reorder.count(next_seq)) {
+                reorder_bytes -= reorder[next_seq].size();
+                ready.push_back(std::move(reorder[next_seq]));
+                reorder.erase(next_seq);
+                next_seq++;
+            }
+        }
+        // push outside reorder lock (blocking backpressure must not stall
+        // other packet POSTs); drain_mu keeps in-order delivery
+        std::lock_guard<std::mutex> lk(drain_mu);
+        for (auto &p : ready) up.push(p);
+    }
+};
+
 template <typename Stream>
 static void run_vless(Stream &s, ByteQueue &down_q, Session &session) {
     uint8_t ver = 0;
@@ -940,6 +1005,7 @@ static void run_vless(Stream &s, ByteQueue &down_q, Session &session) {
     Bytes uuid(16);
     if (!s.read_plain_exact(uuid.data(), 16)) return;
     if (!CFG.uuids.count(to_str(uuid))) return;
+    session.authed = true;
     uint8_t addon_len = 0;
     if (!s.read_plain_exact(&addon_len, 1)) return;
     if (addon_len) {
@@ -979,14 +1045,14 @@ static void run_vless(Stream &s, ByteQueue &down_q, Session &session) {
     if (cmd == 1) {
         int fd = dial_tcp(host, port);
         if (fd < 0) return;
-        session_set_target(session, fd);
+        session.add_target(fd);
         s.write_plain(resp);
         std::thread up_thread([&] {
             uint8_t buf[32768];
             while (true) {
                 size_t n = s.read_plain(buf, sizeof(buf));
                 if (n == 0) break;
-                session_touch(session);
+                session.touch();
                 if (!send_all(fd, buf, n)) break;
             }
             shutdown(fd, SHUT_WR);
@@ -995,13 +1061,14 @@ static void run_vless(Stream &s, ByteQueue &down_q, Session &session) {
         while (true) {
             ssize_t n = recv(fd, buf, sizeof(buf), 0);
             if (n <= 0) break;
-            session_touch(session);
+            session.touch();
             if (!s.write_plain(buf, n)) break;
         }
         shutdown(fd, SHUT_RDWR);
-        close(fd);
-        down_q.close();
+        session.up.close();  // wake up_thread
         up_thread.join();
+        session.close_target(fd);
+        down_q.close();
     } else {
         // UDP: length-prefixed packets
         addrinfo hints{}, *res = nullptr;
@@ -1023,6 +1090,7 @@ static void run_vless(Stream &s, ByteQueue &down_q, Session &session) {
         }
         freeaddrinfo(res);
         if (fd < 0) return;
+        session.add_target(fd);
         s.write_plain(resp);
         std::atomic<bool> alive{true};
         std::thread down_thread([&] {
@@ -1050,48 +1118,21 @@ static void run_vless(Stream &s, ByteQueue &down_q, Session &session) {
         }
         alive = false;
         shutdown(fd, SHUT_RDWR);
-        close(fd);
-        down_q.close();
         down_thread.join();
+        session.close_target(fd);
+        down_q.close();
     }
 }
 
-// ---------- XHTTP sessions (packet-up only) ----------
-struct Session {
-    ByteQueue up, down;
-    std::atomic<bool> get_bound{false};
-    std::mutex mu;
-    std::map<uint64_t, Bytes> reorder;
-    size_t reorder_bytes = 0;
-    uint64_t next_seq = 0;
-    std::atomic<int64_t> last_activity{std::time(nullptr)};
-    std::atomic<int> target_fd{-1};
-    std::chrono::steady_clock::time_point created =
-        std::chrono::steady_clock::now();
-    void push_packet(uint64_t seq, const Bytes &payload) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (seq < next_seq) return;
-        if (seq > next_seq + 1024) return;
-        if (reorder.count(seq)) return;
-        if (reorder.size() > 1024 ||
-            reorder_bytes + payload.size() > 32 * 1024 * 1024)
-            return;  // bound buffered posts (packet-up OOM guard)
-        reorder_bytes += payload.size();
-        reorder[seq] = payload;
-        while (reorder.count(next_seq)) {
-            reorder_bytes -= reorder[next_seq].size();
-            up.push(reorder[next_seq]);
-            reorder.erase(next_seq);
-            next_seq++;
-        }
-        last_activity = std::time(nullptr);
-    }
-};
-static void session_set_target(Session &s, int fd) { s.target_fd = fd; }
-static void session_touch(Session &s) { s.last_activity = std::time(nullptr); }
 static std::mutex g_sessions_mu;
 static std::map<std::string, std::shared_ptr<Session>> g_sessions;
 
+static void erase_session(const std::string &id,
+                          const std::shared_ptr<Session> &s) {
+    std::lock_guard<std::mutex> lk(g_sessions_mu);
+    auto it = g_sessions.find(id);
+    if (it != g_sessions.end() && it->second == s) g_sessions.erase(it);
+}
 static std::shared_ptr<Session> upsert_session(const std::string &id) {
     std::lock_guard<std::mutex> lk(g_sessions_mu);
     auto it = g_sessions.find(id);
@@ -1100,31 +1141,48 @@ static std::shared_ptr<Session> upsert_session(const std::string &id) {
     auto s = std::make_shared<Session>();
     g_sessions[id] = s;
     std::thread([s, id] {
-        if (CFG.enc) {
-            EncStream es;
-            es.up = &s->up;
-            es.down = &s->down;
-            if (enc_handshake(es)) run_vless(es, s->down, *s);
-        } else {
-            PlainStream ps{&s->up, &s->down};
-            run_vless(ps, s->down, *s);
+        try {
+            if (CFG.enc) {
+                EncStream es;
+                es.up = &s->up;
+                es.down = &s->down;
+                if (enc_handshake(es)) run_vless(es, s->down, *s);
+            } else {
+                PlainStream ps{&s->up, &s->down};
+                run_vless(ps, s->down, *s);
+            }
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "session error: %s\n", e.what());
         }
         s->up.close();
         s->down.close();
-        std::lock_guard<std::mutex> lk2(g_sessions_mu);
-        g_sessions.erase(id);
-    }).detach();
-    // reap sessions whose GET never arrives
-    std::thread([s, id] {
-        std::this_thread::sleep_for(std::chrono::seconds(30));
-        if (!s->get_bound) {
-            s->up.close();
-            s->down.close();
-            std::lock_guard<std::mutex> lk2(g_sessions_mu);
-            g_sessions.erase(id);
-        }
+        // keep buffered reply for a late GET; reaper cleans the rest
+        if (s->get_bound) erase_session(id, s);
     }).detach();
     return s;
+}
+// reap: GET never arrives (30s), never authed (60s), idle (15min)
+static void reaper() {
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        int64_t now = std::time(nullptr);
+        std::vector<std::shared_ptr<Session>> dead;
+        {
+            std::lock_guard<std::mutex> lk(g_sessions_mu);
+            for (auto it = g_sessions.begin(); it != g_sessions.end();) {
+                auto &sess = it->second;
+                if ((!sess->get_bound && now - sess->created >= 30) ||
+                    (!sess->authed && now - sess->created >= 60) ||
+                    now - sess->last_activity > 900) {
+                    dead.push_back(sess);
+                    it = g_sessions.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto &sess : dead) sess->abort();
+    }
 }
 
 // ---------- HTTP/1.1 origin server ----------
@@ -1141,8 +1199,9 @@ static std::string lower(std::string s) {
 static bool read_http_head(int fd, HttpRequest &req, std::string initial = "") {
     std::string data = initial;
     char buf[8192];
+    int64_t deadline = std::time(nullptr) + 60;  // slow-loris bound
     while (data.find("\r\n\r\n") == std::string::npos) {
-        if (data.size() > 65536) return false;
+        if (data.size() > 65536 || std::time(nullptr) > deadline) return false;
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n <= 0) return false;
         data.append(buf, n);
@@ -1279,6 +1338,121 @@ static bool read_body_exact(int fd, HttpRequest &req, Bytes &out, size_t max_len
     }
 }
 
+
+// POST without seq: long-lived request body carrying the uplink (stream-up).
+// Replies 200 chunked immediately and sends a padding chunk every 25s so
+// intermediaries do not time the stream out.
+static void serve_stream_up(int fd, HttpRequest &req, Session &session) {
+    http_reply(fd, 200, "", true);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread pad_thread([&] {
+        std::unique_lock<std::mutex> lk(mu);
+        while (!cv.wait_for(lk, std::chrono::seconds(25), [&] { return done; })) {
+            std::string pad(100 + rand_bytes(2)[0] % 900, 'X');
+            char head[16];
+            std::snprintf(head, sizeof(head), "%zx\r\n", pad.size());
+            std::string chunk = head + pad + "\r\n";
+            if (!send_all(fd, reinterpret_cast<const uint8_t *>(chunk.data()),
+                          chunk.size()))
+                break;
+        }
+    });
+    std::string buf = req.leftover;
+    int64_t closed_at = 0;
+    auto aborted = [&] {
+        if (!session.up.is_closed()) return false;
+        if (!closed_at) closed_at = std::time(nullptr);
+        return std::time(nullptr) - closed_at >= 10;
+    };
+    auto fill = [&]() -> bool {  // false = EOF/error/abort
+        for (;;) {
+            if (aborted()) return false;
+            pollfd p{fd, POLLIN, 0};
+            int r = poll(&p, 1, 1000);
+            if (r < 0 && errno == EINTR) continue;
+            if (r == 0) continue;
+            char tmp[32768];
+            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+            if (n <= 0) return false;
+            buf.append(tmp, n);
+            return true;
+        }
+    };
+    auto sink = [&](const char *d, size_t n) {
+        session.touch();
+        return session.up.push(reinterpret_cast<const uint8_t *>(d), n);
+    };
+    bool io_err = false;
+    auto it_te = req.headers.find("transfer-encoding");
+    auto it_cl = req.headers.find("content-length");
+    if (it_te != req.headers.end() &&
+        lower(it_te->second).find("chunked") != std::string::npos) {
+        while (true) {
+            size_t eol = buf.find("\r\n");
+            while (eol == std::string::npos) {
+                if (buf.size() > 4096 || !fill()) { io_err = true; break; }
+                eol = buf.find("\r\n");
+            }
+            if (io_err) break;
+            std::string hex = buf.substr(0, buf.find(';', 0) < eol ? buf.find(';', 0) : eol);
+            errno = 0;
+            char *end = nullptr;
+            long chunk = std::strtol(hex.c_str(), &end, 16);
+            if (errno || end == hex.c_str() || *end || chunk < 0 ||
+                chunk > 16 * 1024 * 1024) { io_err = true; break; }
+            buf.erase(0, eol + 2);
+            if (chunk == 0) break;
+            size_t remain = static_cast<size_t>(chunk);
+            while (remain) {
+                if (buf.empty() && !fill()) { io_err = true; break; }
+                size_t take = std::min(remain, buf.size());
+                if (!sink(buf.data(), take)) { io_err = true; break; }
+                buf.erase(0, take);
+                remain -= take;
+            }
+            if (io_err) break;
+            while (buf.size() < 2)
+                if (!fill()) { io_err = true; break; }
+            if (io_err || buf.compare(0, 2, "\r\n") != 0) { io_err = true; break; }
+            buf.erase(0, 2);
+        }
+    } else if (it_cl != req.headers.end()) {
+        long len;
+        if (!parse_long_safe(it_cl->second, len) || len < 0) {
+            io_err = true;
+        } else {
+            size_t remain = static_cast<size_t>(len);
+            while (remain) {
+                if (buf.empty() && !fill()) { io_err = true; break; }
+                size_t take = std::min(remain, buf.size());
+                if (!sink(buf.data(), take)) { io_err = true; break; }
+                buf.erase(0, take);
+                remain -= take;
+            }
+        }
+    } else {  // until close
+        while (true) {
+            if (!buf.empty()) {
+                if (!sink(buf.data(), buf.size())) break;
+                buf.clear();
+            }
+            if (!fill()) break;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+    }
+    cv.notify_all();
+    pad_thread.join();
+    session.up.close();
+    if (!io_err) send_all(fd, reinterpret_cast<const uint8_t *>("0\r\n\r\n"), 5);
+}
+
+static std::atomic<int> g_conns{0};
+static constexpr int kMaxConns = 8192;
 static void handle_conn(int fd) {
     timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1348,8 +1522,7 @@ static void handle_conn(int fd) {
             size_t n = session->down.read_some(buf, sizeof(buf), 20000);
             if (n == 0) {
                 // keepalive chunk check: closed?
-                std::lock_guard<std::mutex> lk(session->down.mu);
-                if (session->down.closed && session->down.buf.empty()) break;
+                if (session->down.drained()) break;
                 continue;
             }
             char head[32];
@@ -1361,6 +1534,23 @@ static void handle_conn(int fd) {
         }
         send_all(fd, reinterpret_cast<const uint8_t *>("0\r\n\r\n"), 5);
         session->up.close();
+        close(fd);
+        return;
+    }
+    if (req.method != "GET" && seq_str.empty()) {
+        // stream-up
+        if (req.method != "POST" && req.method != "PUT" &&
+            req.method != "PATCH") {
+            http_reply(fd, 405);
+            close(fd);
+            return;
+        }
+        if (session->stream_post_bound.exchange(true)) {
+            http_reply(fd, 409);
+            close(fd);
+            return;
+        }
+        serve_stream_up(fd, req, *session);
         close(fd);
         return;
     }
@@ -1509,32 +1699,24 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::printf("vless-xhttp-cpp listening on :%d path=%s enc=%s "
-                "(packet-up, plaintext HTTP origin)\n",
+                "(stream-up + packet-up, plaintext HTTP origin)\n",
                 CFG.port, CFG.path.c_str(), CFG.enc ? "on" : "off");
     std::fflush(stdout);
-    std::thread([] {
-        while (true) {
-            std::this_thread::sleep_for(std::chrono::seconds(30));
-            int64_t now = std::time(nullptr);
-            std::vector<std::shared_ptr<Session>> idle;
-            {
-                std::lock_guard<std::mutex> lk(g_sessions_mu);
-                for (auto &[id, sess] : g_sessions)
-                    if (now - sess->last_activity > 900) idle.push_back(sess);
-            }
-            for (auto &sess : idle) {
-                sess->up.close();
-                sess->down.close();
-                int tfd = sess->target_fd.load();
-                if (tfd >= 0) shutdown(tfd, SHUT_RDWR);
-            }
-        }
-    }).detach();
+    std::thread(reaper).detach();
     while (true) {
         int fd = accept(listen_fd, nullptr, nullptr);
         if (fd < 0) continue;
+        if (g_conns >= kMaxConns) { close(fd); continue; }
         int nodelay = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        std::thread(handle_conn, fd).detach();
+        g_conns++;
+        std::thread([](int cfd) {
+            try {
+                handle_conn(cfd);
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "connection error: %s\n", e.what());
+            }
+            g_conns--;
+        }, fd).detach();
     }
 }

@@ -1,9 +1,9 @@
 # vxcpp
 
 C++ 原生 VLESS + XHTTP + VLESS Encryption 服务端核心，不依赖 Xray。
-只保留适合 Cloudflare CDN 的模式：**packet-up**（stream-up 经 CDN 实测不通，v1.1 已移除），
+适合 Cloudflare CDN 的模式：**stream-up + packet-up**（stream-up 需区域开启 gRPC），
 源站明文 HTTP/1.1 回源（Flexible + Origin Rules），与原脚本架构一致。
-不做 stream-one / stream-up（CDN 下用不上）。
+不做 stream-one。
 
 ## 构建
 
@@ -26,7 +26,7 @@ make
 - 支持 native / xorpub / random 三种模式、1-RTT 与 0-RTT ticket 复用
 - 多个 `--uuid` 可加多个用户
 - `--allow-private` 允许转发到内网地址（默认拦截，相当于脚本里的 geoip:private 规则）
-- 客户端链接：`alpn=h3&mode=packet-up`
+- 客户端链接：stream-up `alpn=h2&mode=stream-up`，packet-up `alpn=h3&mode=packet-up`
 
 Cloudflare 侧设置与原脚本一致：专用子域名、Flexible、Origin Rules
 （主机名 + 路径前缀 → 源站端口）、橙云、该路径关缓存/跳过 WAF/开启 gRPC。
@@ -34,19 +34,21 @@ Cloudflare 侧设置与原脚本一致：专用子域名、Flexible、Origin Rul
 ## 一键安装（Debian/Ubuntu + systemd）
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/chaox7061/vxcpp/v1.1/scripts/vxcpp.sh -o vxcpp.sh
+curl -fsSL https://raw.githubusercontent.com/chaox7061/vxcpp/v1.2/scripts/vxcpp.sh -o vxcpp.sh
 sh vxcpp.sh example.com [端口，默认 18083]
 ```
 
 下载预编译静态二进制（amd64/arm64）到 /usr/local/bin/vxcpp，自动生成
 UUID/随机路径/密钥，写配置 /etc/vxcpp.conf（600），systemd 或 OpenRC
-服务（root 运行，Restart=always / supervise-daemon 自启），打印 packet-up 链接。
+服务（root 运行，Restart=always / supervise-daemon 自启），打印 stream-up + packet-up 两条链接。
 重装会重新生成 UUID/路径/密钥。
 
 ## 运行保障
 
-- 上下行队列 8MB 背压上限，packet-up 重排缓冲 32MB 上限（防 #7764 类 OOM）
-- 会话上限 4096，GET 未到 30 秒回收，空闲 15 分钟回收
+- 上下行分块队列 8MB 背压上限，packet-up 重排缓冲 32MB / 1024 包上限
+- 会话上限 4096，连接上限 8192，GET 未到 30 秒回收，未认证 60 秒回收，空闲 15 分钟回收
+- stream-up 25 秒 padding chunk 防中间层超时，HTTP 头 60 秒 slow-loris 期限
+- 0-RTT ticket 表上限 16384，过期定期清理；SSRF 拦截含 IPv4-mapped/NAT64/6to4
 - packet-up 支持 HTTP keep-alive 复用连接
 - 默认拦截内网目标，Host/路径/x_padding 校验
 
@@ -54,4 +56,3 @@ UUID/随机路径/密钥，写配置 /etc/vxcpp.conf（600），systemd 或 Open
 
 - 本地 Xray 客户端互通：none / X25519 / ML-KEM-768，native / xorpub / random，1-RTT 与 0-RTT
 - aws01 真机 + 真实 Cloudflare CDN：packet-up + Encryption 实测约 7.9 MB/s（RN 客户端）
-- stream-up 经 CDN 超时（直连源站可通），v1.1 已移除该模式
