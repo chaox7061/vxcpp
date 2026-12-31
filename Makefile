@@ -1,7 +1,7 @@
 CXX ?= g++
 CC ?= cc
-CXXFLAGS ?= -O2 -std=c++17 -Wall
-CFLAGS ?= -O2
+CXXFLAGS ?= -O2 -std=c++17 -Wall -fstack-protector-strong -D_FORTIFY_SOURCE=2
+CFLAGS ?= -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2
 all: vxcpp
 mlkem_native.o: mlkem/mlkem_native.c
 	$(CC) $(CFLAGS) -Imlkem -c $< -o $@

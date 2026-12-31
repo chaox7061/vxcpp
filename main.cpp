@@ -1,5 +1,5 @@
 // vless-xhttp-cpp: C++ 原生 VLESS + XHTTP + VLESS Encryption 服务端核心
-// 仅保留适合 Cloudflare CDN 的模式: stream-up (h2 主链接) + packet-up (h3 备用)
+// 仅保留适合 Cloudflare CDN 的模式: packet-up (stream-up 经 CDN 不可用, 已移除)
 // 源站明文 HTTP/1.1 (Flexible + Origin Rules 回源), 不依赖 Xray。
 // ML-KEM-768 使用 vendored mlkem-native (见 MLKEM-LICENSE), 其余密码学用 OpenSSL。
 #include <arpa/inet.h>
@@ -319,12 +319,7 @@ struct CtrStream {
             if (pos >= keystream.size()) {
                 Bytes block = iv;
                 uint64_t c = counter++;
-                for (int j = 0; j < 8; j++)
-                    block[15 - j] = static_cast<uint8_t>(
-                        block[15 - j] + ((c >> (8 * j)) & 255) +
-                        (j > 0 && false ? 1 : 0));
-                // proper 128-bit big-endian add of counter to iv
-                block = iv;
+                // 128-bit big-endian add of counter to iv
                 uint64_t carry = c;
                 for (int j = 15; j >= 0 && carry; j--) {
                     uint64_t v = block[j] + (carry & 255);
@@ -472,7 +467,12 @@ static bool parse_long_safe(const std::string &s, long &out) {
     out = v; return true;
 }
 static bool parse_ll_safe(const std::string &s, long long &out) {
-    long v; if (!parse_long_safe(s, v)) return false; out = v; return true;
+    if (s.empty()) return false;
+    errno = 0; char *end = nullptr;
+    long long v = std::strtoll(s.c_str(), &end, 10);
+    while (end && (*end==' '||*end=='\t')) end++;
+    if (errno || !end || *end) return false;
+    out = v; return true;
 }
 static bool parse_decryption(const std::string &raw) {
     if (raw == "none" || raw.empty()) return true;
@@ -494,6 +494,7 @@ static bool parse_decryption(const std::string &raw) {
     long long sf=0, st=0;
     if (!parse_ll_safe(sec.substr(0, dash), sf)) return false;
     if (dash != std::string::npos && !parse_ll_safe(sec.substr(dash + 1), st)) return false;
+    if (sf < 0 || sf > 65535 || st < 0 || st > 65535 || (st && st < sf)) return false;
     CFG.seconds_from = sf; CFG.seconds_to = st;
     size_t i = 3;
     while (i < parts.size() && parts[i].size() < 20) i++;  // padding spec, ignored
@@ -878,8 +879,18 @@ static bool is_private_ip(const sockaddr *sa) {
             reinterpret_cast<const sockaddr_in6 *>(sa)->sin6_addr.s6_addr;
         bool loop = true;
         for (int i = 0; i < 15; i++) if (p[i]) loop = false;
-        return (loop && p[15] == 1) || p[0] == 0xfe || (p[0] & 0xfe) == 0xfc ||
-               p[0] == 0xff;
+        if (loop && p[15] <= 1) return true;  // :: and ::1
+        // IPv4-mapped ::ffff:a.b.c.d -> apply IPv4 rules
+        bool mapped = true;
+        for (int i = 0; i < 10; i++) if (p[i]) mapped = false;
+        if (mapped && p[10] == 0xff && p[11] == 0xff) {
+            uint8_t a = p[12], b = p[13];
+            return a == 10 || a == 127 || a == 0 ||
+                   (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
+                   (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127) ||
+                   a >= 224;
+        }
+        return p[0] == 0xfe || (p[0] & 0xfe) == 0xfc || p[0] == 0xff;
     }
     return true;
 }
@@ -1045,11 +1056,10 @@ static void run_vless(Stream &s, ByteQueue &down_q, Session &session) {
     }
 }
 
-// ---------- XHTTP sessions (stream-up + packet-up only) ----------
+// ---------- XHTTP sessions (packet-up only) ----------
 struct Session {
     ByteQueue up, down;
     std::atomic<bool> get_bound{false};
-    std::atomic<bool> stream_post_bound{false};
     std::mutex mu;
     std::map<uint64_t, Bytes> reorder;
     size_t reorder_bytes = 0;
@@ -1154,10 +1164,16 @@ static bool read_http_head(int fd, HttpRequest &req, std::string initial = "") {
         size_t e = head.find("\r\n", pos);
         std::string h = head.substr(pos, e == std::string::npos ? e : e - pos);
         size_t colon = h.find(':');
-        if (colon != std::string::npos) {
+        if (colon != std::string::npos && colon > 0) {
+            std::string name = lower(h.substr(0, colon));
+            bool bad_name = false;
+            for (char c : name)
+                if (!(std::isalnum((unsigned char)c) || c=='-' || c=='_')) bad_name = true;
+            if (bad_name) return false;
+            if (name == "content-length" && req.headers.count(name)) return false;
             std::string v = h.substr(colon + 1);
             size_t b = v.find_first_not_of(" \t");
-            req.headers[lower(h.substr(0, colon))] =
+            req.headers[name] =
                 b == std::string::npos ? "" : v.substr(b);
         }
         if (e == std::string::npos) break;
@@ -1169,7 +1185,12 @@ static void http_reply(int fd, int code, const std::string &extra = "",
                        bool chunked = false, bool keep_alive = false) {
     std::string pad(100 + rand_bytes(2)[0] % 900, 'X');
     std::string resp = "HTTP/1.1 " + std::to_string(code) +
-                       (code == 200 ? " OK" : " Error") +
+                       (code == 200 ? " OK" : code == 400 ? " Bad Request" :
+                        code == 403 ? " Forbidden" : code == 404 ? " Not Found" :
+                        code == 405 ? " Method Not Allowed" :
+                        code == 409 ? " Conflict" : code == 413 ? " Payload Too Large" :
+                        code == 414 ? " URI Too Long" :
+                        code == 503 ? " Service Unavailable" : " Error") +
                        "\r\nX-Padding: " + pad +
                        "\r\nAccess-Control-Allow-Origin: *"
                        "\r\nX-Accel-Buffering: no"
@@ -1200,59 +1221,6 @@ static bool valid_padding(const HttpRequest &req) {
         }
     }
     return pad.size() >= 100 && pad.size() <= 1000;
-}
-// stream request body (chunked or content-length) into queue; false on error
-static bool stream_body_to_queue(int fd, HttpRequest &req, ByteQueue &q) {
-    std::string buf = req.leftover;
-    auto fill = [&]() -> bool {
-        char tmp[32768];
-        ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) return false;
-        buf.append(tmp, n);
-        return true;
-    };
-    auto it = req.headers.find("transfer-encoding");
-    if (it != req.headers.end() &&
-        lower(it->second).find("chunked") != std::string::npos) {
-        while (true) {
-            size_t eol = buf.find("\r\n");
-            while (eol == std::string::npos) {
-                if (buf.size() > 8192) return false;
-                if (!fill()) return false;
-                eol = buf.find("\r\n");
-            }
-            if (eol > 8192) return false;
-            long chunk = std::strtol(buf.substr(0, eol).c_str(), nullptr, 16);
-            buf.erase(0, eol + 2);
-            if (chunk == 0) return true;
-            if (chunk < 0 || chunk > 16 * 1024 * 1024) return false;
-            size_t need = static_cast<size_t>(chunk) + 2;
-            while (buf.size() < need)
-                if (!fill()) return false;
-            q.push(reinterpret_cast<const uint8_t *>(buf.data()), chunk);
-            buf.erase(0, need);
-        }
-    }
-    auto cl = req.headers.find("content-length");
-    if (cl != req.headers.end()) {
-        long remain; if (!parse_long_safe(cl->second, remain) || remain < 0) return false;
-        while (remain > 0) {
-            if (buf.empty() && !fill()) return false;
-            size_t take = std::min<size_t>(remain, buf.size());
-            q.push(reinterpret_cast<const uint8_t *>(buf.data()), take);
-            buf.erase(0, take);
-            remain -= take;
-        }
-        return true;
-    }
-    // no length: read until close
-    if (!buf.empty())
-        q.push(reinterpret_cast<const uint8_t *>(buf.data()), buf.size());
-    char tmp[32768];
-    ssize_t n;
-    while ((n = recv(fd, tmp, sizeof(tmp), 0)) > 0)
-        q.push(reinterpret_cast<const uint8_t *>(tmp), n);
-    return true;
 }
 static bool read_body_exact(int fd, HttpRequest &req, Bytes &out, size_t max_len) {
     out.clear();
@@ -1348,6 +1316,11 @@ static void handle_conn(int fd) {
         session_id = rest.substr(0, slash);
         seq_str = rest.substr(slash + 1);
     }
+    if (session_id.size() > 128) {
+        http_reply(fd, 414);
+        close(fd);
+        return;
+    }
     if (session_id.empty()) {  // stream-one not supported (not CDN-suitable)
         http_reply(fd, 400);
         close(fd);
@@ -1391,41 +1364,11 @@ static void handle_conn(int fd) {
         close(fd);
         return;
     }
-    if (req.method != "GET" && seq_str.empty()) {
-        // stream-up: long-lived POST body
-        bool expected = false;
-        if (!session->stream_post_bound.compare_exchange_strong(expected, true)) {
-            http_reply(fd, 409);
-            close(fd);
-            return;
-        }
-        http_reply(fd, 200, "", true);
-        timeval notv{0, 0};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &notv, sizeof(notv));
-        std::atomic<bool> post_done{false};
-        std::mutex write_mu;
-        std::thread pad_thread([&] {
-            while (!post_done) {
-                for (int i = 0; i < 25 && !post_done; i++)
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
-                if (post_done) break;
-                std::string chunk = "64\r\n" + std::string(100, 'X') + "\r\n";
-                std::lock_guard<std::mutex> lk(write_mu);
-                if (!post_done)
-                    send_all(fd, reinterpret_cast<const uint8_t *>(chunk.data()),
-                             chunk.size());
-            }
-        });
-        stream_body_to_queue(fd, req, session->up);
-        post_done = true;
-        pad_thread.join();
-        session->up.close();
-        send_all(fd, reinterpret_cast<const uint8_t *>("0\r\n\r\n"), 5);
-        close(fd);
-        return;
-    }
     if (req.method != "GET" && !seq_str.empty()) {
         // packet-up
+        bool seq_ok = !seq_str.empty() && seq_str.size() <= 19;
+        for (char c : seq_str) if (!std::isdigit((unsigned char)c)) seq_ok = false;
+        if (!seq_ok) { http_reply(fd, 400); close(fd); return; }
         uint64_t seq = std::strtoull(seq_str.c_str(), nullptr, 10);
         Bytes payload;
         if (!read_body_exact(fd, req, payload, 1000000)) {
@@ -1566,7 +1509,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::printf("vless-xhttp-cpp listening on :%d path=%s enc=%s "
-                "(stream-up + packet-up, plaintext HTTP origin)\n",
+                "(packet-up, plaintext HTTP origin)\n",
                 CFG.port, CFG.path.c_str(), CFG.enc ? "on" : "off");
     std::fflush(stdout);
     std::thread([] {
