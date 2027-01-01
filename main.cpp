@@ -13,6 +13,7 @@
 #include <openssl/rand.h>
 #include <csignal>
 #include <cerrno>
+#include <fcntl.h>
 #include <fstream>
 #include <poll.h>
 #include <sys/socket.h>
@@ -385,6 +386,27 @@ struct ByteQueue {
         return true;
     }
     bool push(const Bytes &b) { return push(b.data(), b.size()); }
+    // non-blocking push for the h2c event loop: queues what fits, returns
+    // bytes queued (0 with closed=true means queue closed, drop the rest)
+    size_t try_push(const uint8_t *data, size_t len, bool &closed_out) {
+        std::lock_guard<std::mutex> lk(mu);
+        closed_out = closed;
+        if (closed) return 0;
+        size_t take = std::min(len, kCap - total);
+        size_t off = 0;
+        while (off < take) {
+            size_t n = std::min(take - off, size_t(65536));
+            if (!chunks.empty() && chunks.back().size() + n <= 65536)
+                chunks.back().insert(chunks.back().end(), data + off,
+                                     data + off + n);
+            else
+                chunks.emplace_back(data + off, data + off + n);
+            off += n;
+        }
+        total += take;
+        if (take) cv.notify_all();
+        return take;
+    }
     void close() {
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -1478,6 +1500,9 @@ struct H2Stream {
     Bytes down_buf;  // capacity reused across reads, never re-zeroed
     size_t down_len = 0;
     size_t down_off = 0;
+    Bytes pending;  // stream-up bytes not yet queued (backpressure)
+    size_t pending_off = 0;
+    bool end_pending = false;  // END_STREAM seen, close up once drained
 };
 struct H2Conn {
     std::map<int32_t, std::shared_ptr<H2Stream>> streams;
@@ -1511,7 +1536,7 @@ static ssize_t h2_down_read(nghttp2_session *, int32_t, uint8_t *buf,
     auto *st = static_cast<H2Stream *>(source->ptr);
     if (st->down_off >= st->down_len) {
         if (st->down_buf.size() < 32768) st->down_buf.resize(32768);
-        size_t n = st->session->down.read_some(st->down_buf.data(), 32768, 10);
+        size_t n = st->session->down.read_some(st->down_buf.data(), 32768, 0);
         if (n == 0) {
             st->down_len = 0;
             st->down_off = 0;
@@ -1626,6 +1651,10 @@ static void h2_finish(nghttp2_session *sess, int32_t sid, H2Stream &st) {
     if (st.dead || st.finished) return;
     st.finished = true;
     if (st.kind == H2Stream::STREAM_UP) {
+        if (st.pending_off < st.pending.size()) {
+            st.end_pending = true;  // main loop drains, then closes+trailer
+            return;
+        }
         st.session->up.close();
         nghttp2_nv trailer[] = {h2_nv("grpc-status", "0")};
         nghttp2_submit_trailer(sess, sid, trailer, 1);
@@ -1657,24 +1686,78 @@ static int h2_on_data_chunk(nghttp2_session *sess, uint8_t, int32_t sid,
     auto it = conn->streams.find(sid);
     if (it == conn->streams.end()) return 0;
     auto &st = *it->second;
-    if (st.dead || !st.session) return 0;
+    if (st.dead || !st.session) {
+        nghttp2_session_consume(sess, sid, len);
+        return 0;
+    }
     st.session->touch();
     if (st.kind == H2Stream::STREAM_UP) {
-        if (!st.session->up.push(data, len)) {
-            st.dead = true;
-            nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, sid,
-                                      NGHTTP2_CANCEL);
-        }
+        // never block the connection loop on one session's backpressure:
+        // buffer (bounded by the stream window) and consume flow control
+        // only as bytes actually enter the session queue
+        st.pending.insert(st.pending.end(), data, data + len);
     } else if (st.kind == H2Stream::PACKET_UP) {
         if (st.packet.size() + len > 1000000) {
             st.dead = true;
             nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, sid,
                                       NGHTTP2_CANCEL);
+            nghttp2_session_consume(sess, sid, len);
             return 0;
         }
         st.packet.insert(st.packet.end(), data, data + len);
+        nghttp2_session_consume(sess, sid, len);
+    } else {
+        nghttp2_session_consume(sess, sid, len);
     }
     return 0;
+}
+// drain stream-up pending buffers into session queues, consuming h2 flow
+// control for what moved; returns true if anything is still pending
+static bool h2_drain_pending(nghttp2_session *sess, H2Conn &conn) {
+    bool any = false;
+    for (auto &[sid, st] : conn.streams) {
+        if (st->kind != H2Stream::STREAM_UP || !st->session) continue;
+        while (st->pending_off < st->pending.size()) {
+            bool closed = false;
+            size_t n = st->session->up.try_push(
+                st->pending.data() + st->pending_off,
+                st->pending.size() - st->pending_off, closed);
+            if (n) {
+                st->pending_off += n;
+                nghttp2_session_consume(sess, sid, n);
+            }
+            if (closed) {
+                st->pending.clear();
+                st->pending_off = 0;
+                if (!st->dead) {
+                    st->dead = true;
+                    nghttp2_submit_rst_stream(sess, NGHTTP2_FLAG_NONE, sid,
+                                              NGHTTP2_CANCEL);
+                }
+                break;
+            }
+            if (n == 0) break;  // queue full, retry next loop
+        }
+        if (st->pending_off == st->pending.size()) {
+            st->pending.clear();
+            st->pending_off = 0;
+            if (st->end_pending && !st->dead) {
+                st->end_pending = false;
+                st->session->up.close();
+                nghttp2_nv trailer[] = {h2_nv("grpc-status", "0")};
+                nghttp2_submit_trailer(sess, sid, trailer, 1);
+            }
+        } else {
+            any = true;
+            // compact occasionally so pending does not grow unboundedly
+            if (st->pending_off > 65536) {
+                st->pending.erase(st->pending.begin(),
+                                  st->pending.begin() + st->pending_off);
+                st->pending_off = 0;
+            }
+        }
+    }
+    return any;
 }
 static int h2_on_stream_close(nghttp2_session *, int32_t sid, uint32_t,
                               void *user_data) {
@@ -1703,49 +1786,86 @@ static void serve_h2c(int fd) {
         cb, h2_on_stream_close);
     H2Conn conn;
     nghttp2_session *sess = nullptr;
-    int rc = nghttp2_session_server_new(&sess, cb, &conn);
+    // manual flow control: a slow session exhausts only its own stream
+    // window instead of head-of-line blocking the whole connection
+    nghttp2_option *opt = nullptr;
+    nghttp2_option_new(&opt);
+    nghttp2_option_set_no_auto_window_update(opt, 1);
+    int rc = nghttp2_session_server_new2(&sess, cb, &conn, opt);
+    nghttp2_option_del(opt);
     nghttp2_session_callbacks_del(cb);
     if (rc != 0) return;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     nghttp2_settings_entry iv[] = {
         {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 128},
         {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20},
     };
     nghttp2_submit_settings(sess, NGHTTP2_FLAG_NONE, iv, 2);
-    nghttp2_session_set_local_window_size(sess, NGHTTP2_FLAG_NONE, 0, 4 << 20);
+    // connection window >> stream window: one clogged stream (1MB) must
+    // not exhaust the connection window and stall every other stream
+    nghttp2_session_set_local_window_size(sess, NGHTTP2_FLAG_NONE, 0, 16 << 20);
+    // non-blocking send: unsent bytes stay in out_buf, poll watches POLLOUT;
+    // a slow reader cannot pin this loop (and every other stream on it)
+    std::string out_buf;
+    size_t out_off = 0;
     auto flush = [&]() -> bool {
         for (;;) {
-            const uint8_t *out = nullptr;
-            ssize_t n = nghttp2_session_mem_send(sess, &out);
-            if (n < 0) return false;
-            if (n == 0) return true;
-            if (!send_all(fd, out, static_cast<size_t>(n))) return false;
+            if (out_off == out_buf.size()) {
+                out_buf.clear();
+                out_off = 0;
+                const uint8_t *out = nullptr;
+                ssize_t n = nghttp2_session_mem_send(sess, &out);
+                if (n < 0) return false;
+                if (n == 0) return true;
+                out_buf.assign(reinterpret_cast<const char *>(out),
+                               static_cast<size_t>(n));
+            }
+            ssize_t w = send(fd, out_buf.data() + out_off,
+                             out_buf.size() - out_off, MSG_NOSIGNAL);
+            if (w > 0) {
+                out_off += static_cast<size_t>(w);
+                continue;
+            }
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return true;  // retry on POLLOUT
+            if (w < 0 && errno == EINTR) continue;
+            return false;
         }
     };
     int64_t last_recv = std::time(nullptr);
     std::vector<uint8_t> buf(65536);
     while (nghttp2_session_want_read(sess) ||
-           nghttp2_session_want_write(sess)) {
-        if (!flush()) break;
-        if (std::time(nullptr) - last_recv > 180) break;
-        // downlink data only lands in the queue, not the socket: poll short
-        // while a GET_DOWN stream is live so it is not stuck behind 200ms
-        bool has_down = false;
-        for (auto &[sid, st] : conn.streams)
-            if (st->kind == H2Stream::GET_DOWN && !st->dead) has_down = true;
-        pollfd p{fd, POLLIN, 0};
-        int r = poll(&p, 1, has_down ? 10 : 200);
-        if (r < 0 && errno == EINTR) continue;
-        if (r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = recv(fd, buf.data(), buf.size(), 0);
-            if (n <= 0) break;
-            last_recv = std::time(nullptr);
-            if (nghttp2_session_mem_recv(sess, buf.data(),
-                                         static_cast<size_t>(n)) < 0)
-                break;
-        }
+           nghttp2_session_want_write(sess) || out_off < out_buf.size()) {
+        bool pending = h2_drain_pending(sess, conn);
         for (auto &[sid, st] : conn.streams)
             if (st->kind == H2Stream::GET_DOWN && !st->dead)
                 nghttp2_session_resume_data(sess, sid);
+        if (!flush()) break;
+        if (std::time(nullptr) - last_recv > 180) break;
+        // downlink/pending progress happens in queues, not on the socket:
+        // poll short while either is live so it is not stuck behind 200ms
+        bool has_down = false;
+        for (auto &[sid, st] : conn.streams)
+            if (st->kind == H2Stream::GET_DOWN && !st->dead) has_down = true;
+        pollfd p{fd, static_cast<short>(POLLIN |
+                                        (out_off < out_buf.size() ? POLLOUT : 0)),
+                 0};
+        int r = poll(&p, 1, (has_down || pending) ? 5 : 200);
+        if (r < 0 && errno == EINTR) continue;
+        if (r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = recv(fd, buf.data(), buf.size(), 0);
+            if (n == 0) break;
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                errno != EINTR)
+                break;
+            if (n > 0) {
+                last_recv = std::time(nullptr);
+                if (nghttp2_session_mem_recv(sess, buf.data(),
+                                             static_cast<size_t>(n)) < 0)
+                    break;
+            }
+        }
     }
     flush();
     // abrupt disconnect: nghttp2_session_del fires no stream-close
