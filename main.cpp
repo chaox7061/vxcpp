@@ -1008,8 +1008,10 @@ struct Session {
             if (seq < next_seq || seq > next_seq + 1024 || reorder.count(seq))
                 return;
             if (reorder.size() > 1024 ||
-                reorder_bytes + payload.size() > 32 * 1024 * 1024)
-                return;  // bound buffered posts (packet-up OOM guard)
+                reorder_bytes + payload.size() > 8 * 1024 * 1024)
+                return;  // bound buffered posts (packet-up OOM guard;
+                         // 8MB: unauthenticated sessions can fill this
+                         // before the 60s reaper, 32MB was too generous)
             reorder_bytes += payload.size();
             reorder[seq] = payload;
             while (reorder.count(next_seq)) {
@@ -1727,6 +1729,12 @@ static bool h2_drain_pending(nghttp2_session *sess, H2Conn &conn) {
                 nghttp2_session_consume(sess, sid, n);
             }
             if (closed) {
+                // consume discarded bytes too: manual flow control only
+                // replenishes the connection window on consume, and
+                // nghttp2 does no window accounting on stream close, so
+                // dropping pending silently leaks connection window
+                size_t remaining = st->pending.size() - st->pending_off;
+                if (remaining) nghttp2_session_consume(sess, sid, remaining);
                 st->pending.clear();
                 st->pending_off = 0;
                 if (!st->dead) {
@@ -1759,12 +1767,18 @@ static bool h2_drain_pending(nghttp2_session *sess, H2Conn &conn) {
     }
     return any;
 }
-static int h2_on_stream_close(nghttp2_session *, int32_t sid, uint32_t,
+static int h2_on_stream_close(nghttp2_session *sess, int32_t sid, uint32_t,
                               void *user_data) {
     auto *conn = static_cast<H2Conn *>(user_data);
     auto it = conn->streams.find(sid);
     if (it != conn->streams.end()) {
         auto &st = *it->second;
+        // RST with undrained pending: consume the discarded bytes so
+        // the connection window is replenished (consume replenishes
+        // the connection window even when the stream is already gone)
+        if (st.pending_off < st.pending.size())
+            nghttp2_session_consume(sess, sid,
+                                    st.pending.size() - st.pending_off);
         if (st.kind == H2Stream::STREAM_UP && st.session)
             st.session->up.close();
         if (st.kind == H2Stream::GET_DOWN && st.session)
@@ -1809,6 +1823,8 @@ static void serve_h2c(int fd) {
     // a slow reader cannot pin this loop (and every other stream on it)
     std::string out_buf;
     size_t out_off = 0;
+    int64_t last_recv = std::time(nullptr);
+    int64_t last_send = last_recv;
     auto flush = [&]() -> bool {
         for (;;) {
             if (out_off == out_buf.size()) {
@@ -1825,6 +1841,7 @@ static void serve_h2c(int fd) {
                              out_buf.size() - out_off, MSG_NOSIGNAL);
             if (w > 0) {
                 out_off += static_cast<size_t>(w);
+                last_send = std::time(nullptr);
                 continue;
             }
             if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -1833,7 +1850,6 @@ static void serve_h2c(int fd) {
             return false;
         }
     };
-    int64_t last_recv = std::time(nullptr);
     std::vector<uint8_t> buf(65536);
     while (nghttp2_session_want_read(sess) ||
            nghttp2_session_want_write(sess) || out_off < out_buf.size()) {
@@ -1842,7 +1858,10 @@ static void serve_h2c(int fd) {
             if (st->kind == H2Stream::GET_DOWN && !st->dead)
                 nghttp2_session_resume_data(sess, sid);
         if (!flush()) break;
-        if (std::time(nullptr) - last_recv > 180) break;
+        // idle only when both directions are quiet: a long download
+        // has almost no uplink bytes and must not be cut at 180s
+        int64_t now = std::time(nullptr);
+        if (now - last_recv > 180 && now - last_send > 180) break;
         // downlink/pending progress happens in queues, not on the socket:
         // poll short while either is live so it is not stuck behind 200ms
         bool has_down = false;
