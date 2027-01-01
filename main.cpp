@@ -371,12 +371,28 @@ struct Waker {
     void clear() { uint64_t v; ssize_t r = read(fd, &v, 8); (void)r; }
 };
 struct ByteQueue {
-    std::shared_ptr<Waker> waker;  // guarded by mu
-    void set_waker(const std::shared_ptr<Waker> &w) {
+    // a session queue can be shared by several h2c connections (stream-up
+    // on one, packet-up on another); notify all of them, not just the last
+    // registrant. weak_ptr so dead connections drop out (and their eventfd
+    // closes) instead of accumulating
+    std::vector<std::weak_ptr<Waker>> wakers;  // guarded by mu
+    void add_waker(const std::shared_ptr<Waker> &w) {
         std::lock_guard<std::mutex> lk(mu);
-        waker = w;
+        for (auto it = wakers.begin(); it != wakers.end();) {
+            auto cur = it->lock();
+            if (!cur) it = wakers.erase(it);
+            else if (cur == w) return;
+            else ++it;
+        }
+        wakers.push_back(w);
     }
-    void notify_waker() { if (waker) waker->wake(); }  // call with mu held
+    void notify_waker() {  // call with mu held
+        for (auto it = wakers.begin(); it != wakers.end();) {
+            auto cur = it->lock();
+            if (!cur) it = wakers.erase(it);
+            else { cur->wake(); ++it; }
+        }
+    }
     std::mutex mu;
     std::condition_variable cv;
     std::condition_variable cv_space;
@@ -1649,6 +1665,7 @@ struct H2Stream {
     bool awaiting_ack = false; // packet-up: 200 held back until queue has room
     Bytes pad;                 // stream-up keepalive padding in flight
     size_t pad_off = 0;
+    bool pad_in_flight = false;  // submitted, not yet fully read by nghttp2
     int64_t last_pad = 0;
 };
 struct H2Conn {
@@ -1772,7 +1789,7 @@ static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st,
         if (!st.session->get_bound.compare_exchange_strong(expected, true))
             return fail(403);
         st.kind = H2Stream::GET_DOWN;
-        st.session->down.set_waker(waker);
+        st.session->down.add_waker(waker);
         st.responded = true;
         h2_respond(sess, sid, 200, "text/event-stream", false);
         nghttp2_data_provider prd;
@@ -1786,7 +1803,7 @@ static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st,
     if (seq_str.empty()) {  // stream-up: reply headers now, body streams in
         if (st.session->stream_post_bound.exchange(true)) return fail(409);
         st.kind = H2Stream::STREAM_UP;
-        st.session->up.set_waker(waker);
+        st.session->up.add_waker(waker);
         st.last_pad = std::time(nullptr);
         st.responded = true;
         h2_respond(sess, sid, 200, "application/grpc", false);
@@ -1798,7 +1815,7 @@ static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st,
     if (!seq_ok) return fail(400);
     st.seq = std::strtoull(seq_str.c_str(), nullptr, 10);
     st.kind = H2Stream::PACKET_UP;
-    st.session->up.set_waker(waker);
+    st.session->up.add_waker(waker);
 }
 static void h2_finish(nghttp2_session *sess, int32_t sid, H2Stream &st) {
     if (st.dead || st.finished) return;
@@ -1931,7 +1948,10 @@ static ssize_t h2_pad_read(nghttp2_session *, int32_t, uint8_t *buf, size_t leng
     size_t n = std::min(length, st->pad.size() - st->pad_off);
     std::memcpy(buf, st->pad.data() + st->pad_off, n);
     st->pad_off += n;
-    if (st->pad_off == st->pad.size()) *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+    if (st->pad_off == st->pad.size()) {
+        *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+        st->pad_in_flight = false;
+    }
     return static_cast<ssize_t>(n);
 }
 static void h2_housekeep(nghttp2_session *sess, H2Conn &conn, int64_t now) {
@@ -1949,17 +1969,22 @@ static void h2_housekeep(nghttp2_session *sess, H2Conn &conn, int64_t now) {
                 h2_respond(sess, sid, 200, "", true);
             }
         }
-        if (st->kind == H2Stream::STREAM_UP && !st->finished && now - st->last_pad >= 25) {
-            st->last_pad = now;
+        // never overwrite pad/pad_off while nghttp2 may still read the
+        // previous chunk; wait until h2_pad_read reports EOF
+        if (st->kind == H2Stream::STREAM_UP && !st->finished &&
+            !st->pad_in_flight && now - st->last_pad >= 25) {
             Bytes pad(100 + rand_bytes(2)[0] % 900, 'X');
             nghttp2_data_provider prd;
             prd.source.ptr = st.get();
             prd.read_callback = h2_pad_read;
             st->pad.swap(pad);
             st->pad_off = 0;
-            // fails harmlessly if the previous chunk is still queued
-            if (nghttp2_submit_data(sess, NGHTTP2_FLAG_NONE, sid, &prd) != 0)
-                st->pad.swap(pad);
+            if (nghttp2_submit_data(sess, NGHTTP2_FLAG_NONE, sid, &prd) == 0) {
+                st->pad_in_flight = true;
+                st->last_pad = now;
+            } else {
+                Bytes().swap(st->pad);
+            }
         }
     }
 }
@@ -2132,8 +2157,18 @@ static void handle_conn(int fd) {
     HttpRequest req;
     // CDNs pool origin connections; closing an idle one early causes 520s
     if (reused && initial.empty()) {
-        pollfd p{fd, POLLIN, 0};
-        if (poll(&p, 1, 300 * 1000) <= 0) { close(fd); return; }
+        // EINTR is not a timeout: keep waiting out the 300s deadline
+        int64_t deadline = now_ms() + 300 * 1000;
+        for (;;) {
+            int64_t left = deadline - now_ms();
+            if (left <= 0) { close(fd); return; }
+            pollfd p{fd, POLLIN, 0};
+            int r = poll(&p, 1, static_cast<int>(left));
+            if (r > 0) break;
+            if (r < 0 && errno == EINTR) continue;
+            close(fd);
+            return;
+        }
     }
     if (!read_http_head(fd, req, initial)) { close(fd); return; }
     initial.clear();
