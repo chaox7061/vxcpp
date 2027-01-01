@@ -48,7 +48,10 @@ using Bytes = std::vector<uint8_t>;
 static std::string to_str(const Bytes &b) { return std::string(b.begin(), b.end()); }
 static Bytes rand_bytes(size_t n) {
     Bytes b(n);
-    RAND_bytes(b.data(), static_cast<int>(n));
+    if (RAND_bytes(b.data(), static_cast<int>(n)) != 1) {
+        std::fprintf(stderr, "RAND_bytes failed\n");
+        std::abort();  // fail closed: never use predictable bytes
+    }
     return b;
 }
 extern "C" int randombytes(uint8_t *out, size_t outlen) {
@@ -1057,6 +1060,7 @@ static int dial_tcp(const std::string &host, int port) {
 static bool send_all(int fd, const uint8_t *d, size_t n) {
     while (n) {
         ssize_t w = send(fd, d, n, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return false;
         d += w;
         n -= w;
@@ -1325,6 +1329,10 @@ static std::shared_ptr<Session> upsert_session(const std::string &id) {
     auto it = g_sessions.find(id);
     if (it != g_sessions.end()) return it->second;
     if (g_sessions.size() >= 4096) return nullptr;
+    size_t unauthed = 0;
+    for (auto &kv : g_sessions)
+        if (!kv.second->authed) unauthed++;
+    if (unauthed >= 256) return nullptr;  // cap pre-auth session/thread flood
     auto s = std::make_shared<Session>();
     g_sessions[id] = s;
     std::thread([s, id] {
@@ -2309,22 +2317,37 @@ static bool parse_uuid(const std::string &s, Bytes &out) {
     for (char c : s)
         if (c != '-') hex += c;
     if (hex.size() != 32) return false;
+    auto hv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
     out.assign(16, 0);
-    for (int i = 0; i < 16; i++)
-        out[i] = static_cast<uint8_t>(
-            (int)std::strtol(hex.substr(i * 2, 2).c_str(), nullptr, 16));
+    for (int i = 0; i < 16; i++) {
+        int hi = hv(hex[i * 2]), lo = hv(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
     return true;
 }
 static void genkey() {
     Bytes priv = rand_bytes(32), pub;
-    x25519_pub(priv, pub);
+    if (!x25519_pub(priv, pub)) {
+        std::fprintf(stderr, "x25519_pub failed\n");
+        std::exit(1);
+    }
     std::printf("Authentication: X25519, not Post-Quantum\n");
     std::printf("\"decryption\": \"mlkem768x25519plus.native.600s.%s\"\n",
                 b64url_encode(priv).c_str());
     std::printf("\"encryption\": \"mlkem768x25519plus.native.0rtt.%s\"\n\n",
                 b64url_encode(pub).c_str());
     Bytes seed = rand_bytes(64), sk(2400), ek(1184);
-    int rc = PQCP_MLKEM_NATIVE_MLKEM768_keypair_derand(ek.data(), sk.data(), seed.data()); (void)rc;
+    int rc = PQCP_MLKEM_NATIVE_MLKEM768_keypair_derand(ek.data(), sk.data(), seed.data());
+    if (rc != 0) {
+        std::fprintf(stderr, "ML-KEM keypair failed\n");
+        std::exit(1);
+    }
     std::printf("Authentication: ML-KEM-768, Post-Quantum\n");
     std::printf("\"decryption\": \"mlkem768x25519plus.native.600s.%s\"\n",
                 b64url_encode(seed).c_str());

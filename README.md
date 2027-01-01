@@ -34,7 +34,7 @@ Cloudflare 侧设置与原脚本一致：专用子域名、Flexible、Origin Rul
 ## 一键安装（Debian/Ubuntu + systemd）
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/chaox7061/vxcpp/v1.10/scripts/vxcpp.sh -o vxcpp.sh
+curl -fsSL https://raw.githubusercontent.com/chaox7061/vxcpp/v1.11/scripts/vxcpp.sh -o vxcpp.sh
 sh vxcpp.sh example.com [端口，默认 18083]
 ```
 
