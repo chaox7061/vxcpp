@@ -365,7 +365,7 @@ struct ByteQueue {
     std::deque<Bytes> chunks;
     size_t head = 0, total = 0;
     bool closed = false;
-    static constexpr size_t kCap = 8 * 1024 * 1024;  // backpressure bound
+    static constexpr size_t kCap = 2 * 1024 * 1024;  // backpressure bound (v1.6: 8MB->2MB, still >> BDP)
     // false = queue closed, data dropped
     bool push(const uint8_t *data, size_t len) {
         size_t off = 0;
@@ -1008,7 +1008,7 @@ struct Session {
             if (seq < next_seq || seq > next_seq + 1024 || reorder.count(seq))
                 return;
             if (reorder.size() > 1024 ||
-                reorder_bytes + payload.size() > 32 * 1024 * 1024)
+                reorder_bytes + payload.size() > 8 * 1024 * 1024)
                 return;  // bound buffered posts (packet-up OOM guard)
             reorder_bytes += payload.size();
             reorder[seq] = payload;
@@ -1802,9 +1802,9 @@ static void serve_h2c(int fd) {
         {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 1 << 20},
     };
     nghttp2_submit_settings(sess, NGHTTP2_FLAG_NONE, iv, 2);
-    // connection window >> stream window: one clogged stream (1MB) must
-    // not exhaust the connection window and stall every other stream
-    nghttp2_session_set_local_window_size(sess, NGHTTP2_FLAG_NONE, 0, 16 << 20);
+    // connection window 4MB (v1.6, was 16MB: RSS) still >> stream window
+    // 1MB: one clogged stream must not stall every other stream
+    nghttp2_session_set_local_window_size(sess, NGHTTP2_FLAG_NONE, 0, 4 << 20);
     // non-blocking send: unsent bytes stay in out_buf, poll watches POLLOUT;
     // a slow reader cannot pin this loop (and every other stream on it)
     std::string out_buf;
