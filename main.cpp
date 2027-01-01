@@ -902,6 +902,9 @@ static bool is_private_ip(const sockaddr *sa) {
     if (!std::memcmp(p, zero, 12)) return true;  // ::, ::1, v4-compatible
     if (!std::memcmp(p, mapped, 12) || !std::memcmp(p, nat64, 12))
         return is_private_v4(be32(p + 12));
+    // local-use NAT64 64:ff9b:1::/48: block whole prefix (local translation)
+    static const uint8_t nat64_local[6] = {0, 0x64, 0xff, 0x9b, 0, 0x01};
+    if (!std::memcmp(p, nat64_local, 6)) return true;
     if (p[0] == 0x20 && p[1] == 0x02) return is_private_v4(be32(p + 2));  // 6to4
     return (p[0] == 0xfe && (p[1] & 0x80)) || (p[0] & 0xfe) == 0xfc || p[0] == 0xff;
 }
@@ -1241,6 +1244,10 @@ static bool read_http_head(int fd, HttpRequest &req, std::string initial = "") {
         if (e == std::string::npos) break;
         pos = e + 2;
     }
+    // TE+CL coexistence: ambiguous body framing (smuggling), reject outright
+    if (req.headers.count("transfer-encoding") &&
+        req.headers.count("content-length"))
+        return false;
     return true;
 }
 static void http_reply(int fd, int code, const std::string &extra = "",
@@ -1468,7 +1475,8 @@ struct H2Stream {
     bool finished = false;
     uint64_t seq = 0;
     Bytes packet;
-    Bytes down_buf;
+    Bytes down_buf;  // capacity reused across reads, never re-zeroed
+    size_t down_len = 0;
     size_t down_off = 0;
 };
 struct H2Conn {
@@ -1501,11 +1509,11 @@ static ssize_t h2_down_read(nghttp2_session *, int32_t, uint8_t *buf,
                             size_t length, uint32_t *data_flags,
                             nghttp2_data_source *source, void *) {
     auto *st = static_cast<H2Stream *>(source->ptr);
-    if (st->down_off >= st->down_buf.size()) {
-        st->down_buf.assign(32768, 0);
+    if (st->down_off >= st->down_len) {
+        if (st->down_buf.size() < 32768) st->down_buf.resize(32768);
         size_t n = st->session->down.read_some(st->down_buf.data(), 32768, 10);
         if (n == 0) {
-            st->down_buf.clear();
+            st->down_len = 0;
             st->down_off = 0;
             if (st->session->down.drained()) {
                 *data_flags |= NGHTTP2_DATA_FLAG_EOF;
@@ -1513,10 +1521,10 @@ static ssize_t h2_down_read(nghttp2_session *, int32_t, uint8_t *buf,
             }
             return NGHTTP2_ERR_DEFERRED;
         }
-        st->down_buf.resize(n);
+        st->down_len = n;
         st->down_off = 0;
     }
-    size_t n = std::min(length, st->down_buf.size() - st->down_off);
+    size_t n = std::min(length, st->down_len - st->down_off);
     std::memcpy(buf, st->down_buf.data() + st->down_off, n);
     st->down_off += n;
     return static_cast<ssize_t>(n);
@@ -1719,8 +1727,13 @@ static void serve_h2c(int fd) {
            nghttp2_session_want_write(sess)) {
         if (!flush()) break;
         if (std::time(nullptr) - last_recv > 180) break;
+        // downlink data only lands in the queue, not the socket: poll short
+        // while a GET_DOWN stream is live so it is not stuck behind 200ms
+        bool has_down = false;
+        for (auto &[sid, st] : conn.streams)
+            if (st->kind == H2Stream::GET_DOWN && !st->dead) has_down = true;
         pollfd p{fd, POLLIN, 0};
-        int r = poll(&p, 1, 200);
+        int r = poll(&p, 1, has_down ? 10 : 200);
         if (r < 0 && errno == EINTR) continue;
         if (r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n = recv(fd, buf.data(), buf.size(), 0);
@@ -1735,6 +1748,17 @@ static void serve_h2c(int fd) {
                 nghttp2_session_resume_data(sess, sid);
     }
     flush();
+    // abrupt disconnect: nghttp2_session_del fires no stream-close
+    // callbacks, so unfinished stream-up/get-down sessions would linger
+    // until the reaper; close their queues to wake run_vless now
+    for (auto &[sid, st] : conn.streams) {
+        if (!st->session) continue;
+        if (st->kind == H2Stream::STREAM_UP ||
+            st->kind == H2Stream::GET_DOWN) {
+            st->session->up.close();
+            st->session->down.close();
+        }
+    }
     nghttp2_session_del(sess);
 }
 
@@ -1743,6 +1767,9 @@ static constexpr int kMaxConns = 8192;
 static void handle_conn(int fd) {
     timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    // bound blocking sends: a client that stops reading must not pin the
+    // thread (or pad_thread's lock) until TCP retransmit timeout
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     {  // h2c prior-knowledge sniff (CF gRPC origin leg)
         static const char kPreface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         char peek[24];
