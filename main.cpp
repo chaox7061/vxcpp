@@ -1109,18 +1109,29 @@ struct Session {
     // drains them as the consumer frees space. push_force bypassed the cap
     // and let unauthenticated packet-up flood RSS (v1.9 audit).
     bool push_packet(uint64_t seq, const Bytes &payload, bool block = true) {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            touch();
-            if (seq < next_seq) return true;
-            if (reorder.count(seq)) return true;
-            if (seq > next_seq + 1024 || reorder.size() > 1024 ||
-                reorder_bytes + payload.size() > 8 * 1024 * 1024)
-                return false;  // bound buffered posts (packet-up OOM guard;
-                               // 8MB: unauthenticated sessions can fill this
-                               // before the 60s reaper, 32MB was too generous)
-            reorder_bytes += payload.size();
-            reorder[seq] = payload;
+        // Blocking callers wait (up to 60s, inside CF's ~100s origin
+        // timeout) for reorder room instead of silently dropping the
+        // packet; duplicate/already-delivered seqs exit at once.
+        for (int waited = 0;; waited++) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                touch();
+                if (seq < next_seq) return true;
+                if (reorder.count(seq)) return true;
+                // the missing head packet is exempt from the 8MB cap:
+                // without it the buffer can never drain (payload itself
+                // is capped at 1MB by both callers, so overshoot is bounded)
+                bool over = seq > next_seq + 1024 || reorder.size() > 1024 ||
+                            (seq != next_seq &&
+                             reorder_bytes + payload.size() > 8 * 1024 * 1024);
+                if (!over) {
+                    reorder_bytes += payload.size();
+                    reorder[seq] = payload;
+                    break;
+                }
+                if (!block || waited >= 6000) return false;
+            }
+            usleep(10000);
         }
         if (block) drain_up_blocking();
         else drain_up_nonblock();
@@ -1825,7 +1836,8 @@ static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st,
     st.kind = H2Stream::PACKET_UP;
     st.session->up.add_waker(waker);
 }
-static void h2_finish(nghttp2_session *sess, int32_t sid, H2Stream &st) {
+static void h2_finish(nghttp2_session *sess, int32_t sid, H2Stream &st,
+                      H2Conn &conn) {
     if (st.dead || st.finished) return;
     st.finished = true;
     if (st.kind == H2Stream::STREAM_UP) {
@@ -1839,8 +1851,22 @@ static void h2_finish(nghttp2_session *sess, int32_t sid, H2Stream &st) {
     } else if (st.kind == H2Stream::PACKET_UP) {
         bool stored = st.session->push_packet(st.seq, st.packet, false);
         Bytes().swap(st.packet);
-        if (stored && !st.session->packet_delivered(st.seq) &&
-            !st.session->up.is_closed())
+        if (!stored) {
+            // dropped by bounds: never fake a 200, the upload stream
+            // has a hole; 503 + abort so the client reconnects
+            st.session->abort();
+            st.responded = true;
+            h2_respond(sess, sid, 503, "", true);
+            return;
+        }
+        // hold back at most 32 acks per connection+session; acking the
+        // rest at once (data is in the reorder buffer) keeps stream
+        // slots free for the missing seq's retry
+        int held = 0;
+        for (auto &[osid, ost] : conn.streams)
+            if (ost->awaiting_ack && ost->session == st.session) held++;
+        if (!st.session->packet_delivered(st.seq) &&
+            !st.session->up.is_closed() && held < 32)
             st.awaiting_ack = true;
         else {
             st.responded = true;
@@ -1861,7 +1887,7 @@ static int h2_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
     if ((frame->hd.type == NGHTTP2_HEADERS ||
          frame->hd.type == NGHTTP2_DATA) &&
         (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
-        h2_finish(sess, frame->hd.stream_id, st);
+        h2_finish(sess, frame->hd.stream_id, st, *conn);
     return 0;
 }
 static int h2_on_data_chunk(nghttp2_session *sess, uint8_t, int32_t sid,
@@ -2293,7 +2319,14 @@ static void handle_conn(int fd) {
             close(fd);
             return;
         }
-        session->push_packet(seq, payload);
+        if (!session->push_packet(seq, payload)) {
+            // dropped by bounds after the 60s wait: 503 + abort,
+            // never fake a 200 over a hole in the upload stream
+            session->abort();
+            http_reply(fd, 503);
+            close(fd);
+            return;
+        }
         std::string conn_hdr =
             req.headers.count("connection") ? lower(req.headers["connection"]) : "";
         bool keep_alive = conn_hdr.find("close") == std::string::npos;
