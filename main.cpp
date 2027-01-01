@@ -519,6 +519,7 @@ struct Config {
     int64_t seconds_from = 600, seconds_to = 0;
     std::vector<Bytes> nfs_skeys;     // 32B x25519 priv or 64B mlkem seed
     std::vector<Bytes> nfs_pkeys;     // 32B or 1184B
+    std::vector<Bytes> nfs_mlkem_sks; // cached 2400B mlkem sk (empty = x25519)
     std::vector<Bytes> hash32s;
     int relays_len = 0;
     bool allow_private = false;
@@ -577,19 +578,21 @@ static bool parse_decryption(const std::string &raw) {
     }
     if (CFG.nfs_skeys.empty()) return false;
     for (auto &k : CFG.nfs_skeys) {
-        Bytes pub;
+        Bytes pub, mlkem_sk;
         if (k.size() == 32) {
             if (!x25519_pub(k, pub)) return false;
             CFG.relays_len += 64;
         } else {
-            Bytes sk(2400);
+            mlkem_sk.assign(2400, 0);
             pub.assign(1184, 0);
-            if (PQCP_MLKEM_NATIVE_MLKEM768_keypair_derand(pub.data(), sk.data(),
+            if (PQCP_MLKEM_NATIVE_MLKEM768_keypair_derand(pub.data(),
+                                                          mlkem_sk.data(),
                                                           k.data()) != 0)
                 return false;
             CFG.relays_len += 1088 + 32;
         }
         CFG.nfs_pkeys.push_back(pub);
+        CFG.nfs_mlkem_sks.push_back(mlkem_sk);
         CFG.hash32s.push_back(blake3::sum256(pub));
     }
     CFG.relays_len -= 32;
@@ -788,13 +791,10 @@ static bool enc_handshake(EncStream &s) {
             if (peer_pub[31] > 127) return false;
             if (!x25519(CFG.nfs_skeys[j], peer_pub, nfs_key)) return false;
         } else {
-            Bytes sk(2400), pub(1184);
-            if (PQCP_MLKEM_NATIVE_MLKEM768_keypair_derand(
-                    pub.data(), sk.data(), CFG.nfs_skeys[j].data()) != 0)
-                return false;
             nfs_key.assign(32, 0);
-            if (PQCP_MLKEM_NATIVE_MLKEM768_dec(nfs_key.data(), relays.data() + off,
-                                               sk.data()) != 0)
+            if (PQCP_MLKEM_NATIVE_MLKEM768_dec(
+                    nfs_key.data(), relays.data() + off,
+                    CFG.nfs_mlkem_sks[j].data()) != 0)
                 return false;
         }
         if (j == CFG.nfs_skeys.size() - 1) break;
@@ -1535,7 +1535,22 @@ static bool read_body_exact(int fd, HttpRequest &req, Bytes &out, size_t max_len
             if (errno || end == buf.c_str()) return false;
             buf.erase(0, eol + 2);
             if (chunk == 0) {
-                // consume trailers until empty line if present (best effort, non-blocking data only)
+                // consume trailer lines until the empty line, else the
+                // leftover CRLF breaks the next keep-alive request parse;
+                // recv timeout bounds a peer that never terminates
+                size_t trailer = 0;
+                while (true) {
+                    size_t teol = buf.find("\r\n");
+                    while (teol == std::string::npos) {
+                        if (trailer + buf.size() > 8192) return false;
+                        if (!fill()) return false;
+                        teol = buf.find("\r\n");
+                    }
+                    trailer += teol + 2;
+                    if (trailer > 8192) return false;
+                    buf.erase(0, teol + 2);
+                    if (teol == 0) break;
+                }
                 req.next = buf;
                 return true;
             }

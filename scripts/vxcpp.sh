@@ -8,7 +8,7 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "unsupported arch $(uname -m)"; exit 1 ;;
 esac
-curl -fsSL "https://raw.githubusercontent.com/chaox7061/vxcpp/v1.13/bin/vxcpp-$ARCH" -o /usr/local/bin/vxcpp.new
+curl -fsSL "https://raw.githubusercontent.com/chaox7061/vxcpp/v1.14/bin/vxcpp-$ARCH" -o /usr/local/bin/vxcpp.new
 chmod +x /usr/local/bin/vxcpp.new
 mv /usr/local/bin/vxcpp.new /usr/local/bin/vxcpp
 UUID=$(cat /proc/sys/kernel/random/uuid)
@@ -26,6 +26,7 @@ Description=vxcpp
 After=network.target
 [Service]
 ExecStart=/usr/local/bin/vxcpp --config /etc/vxcpp.conf
+LimitNOFILE=65536
 Restart=always
 RestartSec=3
 [Install]
@@ -41,6 +42,7 @@ description="vxcpp"
 supervisor=supervise-daemon
 command=/usr/local/bin/vxcpp
 command_args="--config /etc/vxcpp.conf"
+rc_ulimit="-n 65536"
 output_log=/var/log/vxcpp.log
 error_log=/var/log/vxcpp.log
 respawn_delay=10
@@ -53,5 +55,5 @@ EOF
   rc-service vxcpp restart
 fi
 ENCPATH=$(printf '%s' "$WSPATH" | sed 's|/|%2F|g')
-echo "stream-up: vless://$UUID@$HOST:443?encryption=$ENC&security=tls&sni=$HOST&alpn=h2&type=xhttp&host=$HOST&path=$ENCPATH&mode=stream-up#CF-XHTTP-vxcpp-v1.13"
-echo "packet-up: vless://$UUID@$HOST:443?encryption=$ENC&security=tls&sni=$HOST&alpn=h3&type=xhttp&host=$HOST&path=$ENCPATH&mode=packet-up#CF-XHTTP-vxcpp-v1.13"
+echo "stream-up: vless://$UUID@$HOST:443?encryption=$ENC&security=tls&sni=$HOST&alpn=h2&type=xhttp&host=$HOST&path=$ENCPATH&mode=stream-up#CF-XHTTP-vxcpp-v1.14"
+echo "packet-up: vless://$UUID@$HOST:443?encryption=$ENC&security=tls&sni=$HOST&alpn=h3&type=xhttp&host=$HOST&path=$ENCPATH&mode=packet-up#CF-XHTTP-vxcpp-v1.14"
