@@ -1113,6 +1113,7 @@ struct Session {
         // timeout) for reorder room instead of silently dropping the
         // packet; duplicate/already-delivered seqs exit at once.
         for (int waited = 0;; waited++) {
+            if (up.is_closed()) return false;  // session aborted: don't wait out 60s
             {
                 std::lock_guard<std::mutex> lk(mu);
                 touch();
@@ -1121,9 +1122,10 @@ struct Session {
                 // the missing head packet is exempt from the 8MB cap:
                 // without it the buffer can never drain (payload itself
                 // is capped at 1MB by both callers, so overshoot is bounded)
-                bool over = seq > next_seq + 1024 || reorder.size() > 1024 ||
+                bool over = seq > next_seq + 1024 ||
                             (seq != next_seq &&
-                             reorder_bytes + payload.size() > 8 * 1024 * 1024);
+                             (reorder.size() > 1024 ||
+                              reorder_bytes + payload.size() > 8 * 1024 * 1024));
                 if (!over) {
                     reorder_bytes += payload.size();
                     reorder[seq] = payload;
