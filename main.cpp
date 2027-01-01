@@ -4,6 +4,10 @@
 // 注意: CF 开 gRPC 后 stream-up POST 以 h2c (HTTP/2 明文) 回源,
 // GET/packet-up 以 HTTP/1.1 回源, 故同一端口双协议嗅探。
 // ML-KEM-768 使用 vendored mlkem-native (见 MLKEM-LICENSE), 其余密码学用 OpenSSL。
+#include <sys/eventfd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -358,7 +362,21 @@ static bool x25519_pub(const Bytes &priv, Bytes &pub) {
 }
 
 // ---------- byte queue (session uplink/downlink) ----------
+// eventfd that wakes an h2c loop when one of its session queues changes;
+// shared_ptr so a queue outliving the connection never writes a reused fd
+struct Waker {
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ~Waker() { if (fd >= 0) close(fd); }
+    void wake() { uint64_t v = 1; ssize_t r = write(fd, &v, 8); (void)r; }
+    void clear() { uint64_t v; ssize_t r = read(fd, &v, 8); (void)r; }
+};
 struct ByteQueue {
+    std::shared_ptr<Waker> waker;  // guarded by mu
+    void set_waker(const std::shared_ptr<Waker> &w) {
+        std::lock_guard<std::mutex> lk(mu);
+        waker = w;
+    }
+    void notify_waker() { if (waker) waker->wake(); }  // call with mu held
     std::mutex mu;
     std::condition_variable cv;
     std::condition_variable cv_space;
@@ -380,6 +398,7 @@ struct ByteQueue {
                 chunks.emplace_back(data + off, data + off + take);
             off += take;
             total += take;
+            notify_waker();
             lk.unlock();
             cv.notify_all();
         }
@@ -392,6 +411,7 @@ struct ByteQueue {
         std::lock_guard<std::mutex> lk(mu);
         closed_out = closed;
         if (closed) return 0;
+        if (total >= kCap) return 0;  // total can exceed cap via mixed paths
         size_t take = std::min(len, kCap - total);
         size_t off = 0;
         while (off < take) {
@@ -404,13 +424,14 @@ struct ByteQueue {
             off += n;
         }
         total += take;
-        if (take) cv.notify_all();
+        if (take) { cv.notify_all(); notify_waker(); }
         return take;
     }
     void close() {
         {
             std::lock_guard<std::mutex> lk(mu);
             closed = true;
+            notify_waker();
         }
         cv.notify_all();
         cv_space.notify_all();
@@ -443,6 +464,7 @@ struct ByteQueue {
             }
         }
         total -= got;
+        if (got) notify_waker();  // space freed
         lk.unlock();
         if (got) cv_space.notify_all();
         return got;
@@ -930,31 +952,91 @@ static bool is_private_ip(const sockaddr *sa) {
     if (p[0] == 0x20 && p[1] == 0x02) return is_private_v4(be32(p + 2));  // 6to4
     return (p[0] == 0xfe && (p[1] & 0x80)) || (p[0] & 0xfe) == 0xfc || p[0] == 0xff;
 }
-static int dial_tcp(const std::string &host, int port) {
+struct Addr { sockaddr_storage sa; socklen_t len; int family; };
+static int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// getaddrinfo results cached 60s; families interleaved for connect racing
+static std::vector<Addr> resolve_tcp(const std::string &host, int port) {
+    static std::mutex mu;
+    static std::map<std::string, std::pair<int64_t, std::vector<Addr>>> cache;
+    std::string key = host + '\0' + std::to_string(port);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = cache.find(key);
+        if (it != cache.end() && it->second.first > now_ms()) return it->second.second;
+    }
     addrinfo hints{}, *res = nullptr;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_family = AF_UNSPEC;
     if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0)
-        return -1;
-    int fd = -1;
+        return {};
+    std::vector<Addr> fam[2], out;
+    int first = res ? res->ai_family : AF_INET;
     for (auto *ai = res; ai; ai = ai->ai_next) {
         if (is_private_ip(ai->ai_addr)) continue;
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        timeval tv{10, 0};
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-        close(fd);
-        fd = -1;
+        Addr a{};
+        std::memcpy(&a.sa, ai->ai_addr, ai->ai_addrlen);
+        a.len = ai->ai_addrlen;
+        a.family = ai->ai_family;
+        fam[ai->ai_family == first ? 0 : 1].push_back(a);
     }
     freeaddrinfo(res);
-    if (fd >= 0) {
-        timeval tv{0, 0};
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    for (size_t i = 0; i < std::max(fam[0].size(), fam[1].size()) && out.size() < 6; i++)
+        for (auto &f : fam)
+            if (i < f.size()) out.push_back(f[i]);
+    std::lock_guard<std::mutex> lk(mu);
+    if (cache.size() >= 2048) cache.clear();
+    if (!out.empty()) cache[key] = {now_ms() + 60000, out};
+    return out;
+}
+// start the next address every 250ms (or at once on failure), first wins
+static int dial_tcp(const std::string &host, int port) {
+    std::vector<Addr> addrs = resolve_tcp(host, port);
+    std::vector<pollfd> ps;
+    size_t next = 0;
+    int winner = -1;
+    const int64_t deadline = now_ms() + 10000;
+    int64_t next_start = 0;
+    while (winner < 0 && now_ms() < deadline) {
+        if (next < addrs.size() && (ps.empty() || now_ms() >= next_start)) {
+            const Addr &a = addrs[next++];
+            int fd = socket(a.family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+            if (fd < 0) continue;
+            if (connect(fd, reinterpret_cast<const sockaddr *>(&a.sa), a.len) == 0) {
+                winner = fd;
+                break;
+            }
+            if (errno != EINPROGRESS) { close(fd); continue; }
+            ps.push_back({fd, POLLOUT, 0});
+            next_start = now_ms() + 250;
+        }
+        if (ps.empty()) {
+            if (next >= addrs.size()) break;
+            continue;
+        }
+        int64_t until = next < addrs.size() ? std::min(next_start, deadline) : deadline;
+        int r = poll(ps.data(), ps.size(), std::max<int64_t>(0, until - now_ms()));
+        if (r < 0 && errno != EINTR) break;
+        for (size_t i = 0; r > 0 && i < ps.size();) {
+            if (!ps[i].revents) { i++; continue; }
+            int err = 0;
+            socklen_t el = sizeof(err);
+            getsockopt(ps[i].fd, SOL_SOCKET, SO_ERROR, &err, &el);
+            int fd = ps[i].fd;
+            ps.erase(ps.begin() + i);
+            if (!err && winner < 0) winner = fd;
+            else { close(fd); next_start = 0; }
+        }
     }
-    return fd;
+    for (auto &p : ps) close(p.fd);
+    if (winner >= 0) {
+        fcntl(winner, F_SETFL, fcntl(winner, F_GETFL, 0) & ~O_NONBLOCK);
+        int one = 1;
+        setsockopt(winner, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
+    return winner;
 }
 static bool send_all(int fd, const uint8_t *d, size_t n) {
     while (n) {
@@ -978,6 +1060,7 @@ struct Session {
     std::mutex drain_mu; // serializes in-order push to up queue
     std::map<uint64_t, Bytes> reorder;
     size_t reorder_bytes = 0;
+    size_t reorder_head_off = 0;  // bytes of reorder[next_seq] already queued
     uint64_t next_seq = 0;
     std::mutex fd_mu;  // outbound sockets, so abort() never hits a reused fd
     std::set<int> target_fds;
@@ -1000,31 +1083,89 @@ struct Session {
         std::lock_guard<std::mutex> lk(fd_mu);
         for (int fd : target_fds) shutdown(fd, SHUT_RDWR);
     }
-    void push_packet(uint64_t seq, const Bytes &payload) {
-        std::vector<Bytes> ready;
+    // true = packet stored (or already delivered); false = dropped by bounds.
+    // Non-blocking mode never exceeds the 256KB queue cap: packets that do
+    // not fit stay in the (8MB-bounded) reorder buffer until housekeep
+    // drains them as the consumer frees space. push_force bypassed the cap
+    // and let unauthenticated packet-up flood RSS (v1.9 audit).
+    bool push_packet(uint64_t seq, const Bytes &payload, bool block = true) {
         {
             std::lock_guard<std::mutex> lk(mu);
             touch();
-            if (seq < next_seq || seq > next_seq + 1024 || reorder.count(seq))
-                return;
-            if (reorder.size() > 1024 ||
+            if (seq < next_seq) return true;
+            if (reorder.count(seq)) return true;
+            if (seq > next_seq + 1024 || reorder.size() > 1024 ||
                 reorder_bytes + payload.size() > 8 * 1024 * 1024)
-                return;  // bound buffered posts (packet-up OOM guard;
-                         // 8MB: unauthenticated sessions can fill this
-                         // before the 60s reaper, 32MB was too generous)
+                return false;  // bound buffered posts (packet-up OOM guard;
+                               // 8MB: unauthenticated sessions can fill this
+                               // before the 60s reaper, 32MB was too generous)
             reorder_bytes += payload.size();
             reorder[seq] = payload;
-            while (reorder.count(next_seq)) {
-                reorder_bytes -= reorder[next_seq].size();
-                ready.push_back(std::move(reorder[next_seq]));
-                reorder.erase(next_seq);
+        }
+        if (block) drain_up_blocking();
+        else drain_up_nonblock();
+        return true;
+    }
+    bool packet_delivered(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(mu);
+        return seq < next_seq;
+    }
+    void drain_up_nonblock() {
+        std::unique_lock<std::mutex> dl(drain_mu, std::try_to_lock);
+        if (!dl.owns_lock()) return;  // a blocking drain is already working
+        while (true) {
+            Bytes chunk;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                auto it = reorder.find(next_seq);
+                if (it == reorder.end()) return;
+                if (reorder_head_off >= it->second.size()) {
+                    reorder_bytes -= it->second.size();
+                    reorder.erase(it);
+                    next_seq++;
+                    reorder_head_off = 0;
+                    continue;
+                }
+                chunk.assign(it->second.begin() + reorder_head_off,
+                             it->second.end());
+            }
+            bool closed = false;
+            size_t n = up.try_push(chunk.data(), chunk.size(), closed);
+            std::lock_guard<std::mutex> lk(mu);
+            if (closed) {  // session gone: free everything, acks unblock
+                reorder.clear();
+                reorder_bytes = 0;
+                reorder_head_off = 0;
+                return;
+            }
+            if (n == 0) return;  // queue full, housekeep retries on wake
+            reorder_head_off += n;
+            auto it = reorder.find(next_seq);
+            if (it != reorder.end() && reorder_head_off >= it->second.size()) {
+                reorder_bytes -= it->second.size();
+                reorder.erase(it);
                 next_seq++;
+                reorder_head_off = 0;
             }
         }
-        // push outside reorder lock (blocking backpressure must not stall
-        // other packet POSTs); drain_mu keeps in-order delivery
-        std::lock_guard<std::mutex> lk(drain_mu);
-        for (auto &p : ready) up.push(p);
+    }
+    void drain_up_blocking() {
+        std::lock_guard<std::mutex> dl(drain_mu);
+        while (true) {
+            Bytes chunk;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                auto it = reorder.find(next_seq);
+                if (it == reorder.end()) return;
+                chunk.assign(it->second.begin() + reorder_head_off,
+                             it->second.end());
+                reorder_bytes -= it->second.size();
+                reorder.erase(it);
+                next_seq++;
+                reorder_head_off = 0;
+            }
+            if (!chunk.empty() && !up.push(chunk)) return;  // closed
+        }
     }
 };
 
@@ -1505,8 +1646,13 @@ struct H2Stream {
     Bytes pending;  // stream-up bytes not yet queued (backpressure)
     size_t pending_off = 0;
     bool end_pending = false;  // END_STREAM seen, close up once drained
+    bool awaiting_ack = false; // packet-up: 200 held back until queue has room
+    Bytes pad;                 // stream-up keepalive padding in flight
+    size_t pad_off = 0;
+    int64_t last_pad = 0;
 };
 struct H2Conn {
+    std::shared_ptr<Waker> waker = std::make_shared<Waker>();
     std::map<int32_t, std::shared_ptr<H2Stream>> streams;
 };
 // value must outlive the submit call: pass string literals or c_str() of
@@ -1584,7 +1730,8 @@ static int h2_on_header(nghttp2_session *, const nghttp2_frame *frame,
     else if (!n.empty() && n[0] != ':') st->headers[lower(n)] = v;
     return 0;
 }
-static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st) {
+static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st,
+                        const std::shared_ptr<Waker> &waker) {
     auto fail = [&](int code) {
         st.dead = true;
         st.responded = true;
@@ -1625,12 +1772,13 @@ static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st) {
         if (!st.session->get_bound.compare_exchange_strong(expected, true))
             return fail(403);
         st.kind = H2Stream::GET_DOWN;
+        st.session->down.set_waker(waker);
         st.responded = true;
         h2_respond(sess, sid, 200, "text/event-stream", false);
         nghttp2_data_provider prd;
         prd.source.ptr = &st;
         prd.read_callback = h2_down_read;
-        nghttp2_submit_data(sess, NGHTTP2_FLAG_NONE, sid, &prd);
+        nghttp2_submit_data(sess, NGHTTP2_FLAG_END_STREAM, sid, &prd);
         return;
     }
     if (st.method != "POST" && st.method != "PUT" && st.method != "PATCH")
@@ -1638,6 +1786,8 @@ static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st) {
     if (seq_str.empty()) {  // stream-up: reply headers now, body streams in
         if (st.session->stream_post_bound.exchange(true)) return fail(409);
         st.kind = H2Stream::STREAM_UP;
+        st.session->up.set_waker(waker);
+        st.last_pad = std::time(nullptr);
         st.responded = true;
         h2_respond(sess, sid, 200, "application/grpc", false);
         return;
@@ -1648,6 +1798,7 @@ static void h2_validate(nghttp2_session *sess, int32_t sid, H2Stream &st) {
     if (!seq_ok) return fail(400);
     st.seq = std::strtoull(seq_str.c_str(), nullptr, 10);
     st.kind = H2Stream::PACKET_UP;
+    st.session->up.set_waker(waker);
 }
 static void h2_finish(nghttp2_session *sess, int32_t sid, H2Stream &st) {
     if (st.dead || st.finished) return;
@@ -1661,9 +1812,15 @@ static void h2_finish(nghttp2_session *sess, int32_t sid, H2Stream &st) {
         nghttp2_nv trailer[] = {h2_nv("grpc-status", "0")};
         nghttp2_submit_trailer(sess, sid, trailer, 1);
     } else if (st.kind == H2Stream::PACKET_UP) {
-        st.session->push_packet(st.seq, st.packet);
-        st.responded = true;
-        h2_respond(sess, sid, 200, "", true);
+        bool stored = st.session->push_packet(st.seq, st.packet, false);
+        Bytes().swap(st.packet);
+        if (stored && !st.session->packet_delivered(st.seq) &&
+            !st.session->up.is_closed())
+            st.awaiting_ack = true;
+        else {
+            st.responded = true;
+            h2_respond(sess, sid, 200, "", true);
+        }
     }
 }
 static int h2_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
@@ -1675,7 +1832,7 @@ static int h2_on_frame_recv(nghttp2_session *sess, const nghttp2_frame *frame,
     if (frame->hd.type == NGHTTP2_HEADERS &&
         (frame->hd.flags & NGHTTP2_FLAG_END_HEADERS) && !st.responded &&
         st.kind == H2Stream::NONE)
-        h2_validate(sess, frame->hd.stream_id, st);
+        h2_validate(sess, frame->hd.stream_id, st, conn->waker);
     if ((frame->hd.type == NGHTTP2_HEADERS ||
          frame->hd.type == NGHTTP2_DATA) &&
         (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
@@ -1767,6 +1924,45 @@ static bool h2_drain_pending(nghttp2_session *sess, H2Conn &conn) {
     }
     return any;
 }
+// one padding DATA chunk without END_STREAM (client discards stream-up reply body)
+static ssize_t h2_pad_read(nghttp2_session *, int32_t, uint8_t *buf, size_t length,
+                           uint32_t *data_flags, nghttp2_data_source *source, void *) {
+    auto *st = static_cast<H2Stream *>(source->ptr);
+    size_t n = std::min(length, st->pad.size() - st->pad_off);
+    std::memcpy(buf, st->pad.data() + st->pad_off, n);
+    st->pad_off += n;
+    if (st->pad_off == st->pad.size()) *data_flags |= NGHTTP2_DATA_FLAG_EOF;
+    return static_cast<ssize_t>(n);
+}
+static void h2_housekeep(nghttp2_session *sess, H2Conn &conn, int64_t now) {
+    for (auto &[sid, st] : conn.streams) {
+        if (st->dead) continue;
+        if (st->awaiting_ack) {
+            st->session->drain_up_nonblock();
+            // ack once queued; if the session was reaped/aborted (up
+            // closed) ack too, otherwise the stream (and this connection)
+            // would be pinned forever waiting for queue room
+            if (st->session->packet_delivered(st->seq) ||
+                st->session->up.is_closed()) {
+                st->awaiting_ack = false;
+                st->responded = true;
+                h2_respond(sess, sid, 200, "", true);
+            }
+        }
+        if (st->kind == H2Stream::STREAM_UP && !st->finished && now - st->last_pad >= 25) {
+            st->last_pad = now;
+            Bytes pad(100 + rand_bytes(2)[0] % 900, 'X');
+            nghttp2_data_provider prd;
+            prd.source.ptr = st.get();
+            prd.read_callback = h2_pad_read;
+            st->pad.swap(pad);
+            st->pad_off = 0;
+            // fails harmlessly if the previous chunk is still queued
+            if (nghttp2_submit_data(sess, NGHTTP2_FLAG_NONE, sid, &prd) != 0)
+                st->pad.swap(pad);
+        }
+    }
+}
 static int h2_on_stream_close(nghttp2_session *sess, int32_t sid, uint32_t,
                               void *user_data) {
     auto *conn = static_cast<H2Conn *>(user_data);
@@ -1817,7 +2013,8 @@ static void serve_h2c(int fd) {
     };
     nghttp2_submit_settings(sess, NGHTTP2_FLAG_NONE, iv, 2);
     // connection window 16MB (v1.5 value restored in v1.7; v1.6 cut was the wrong lever)
-    // 1MB: one clogged stream must not stall every other stream
+    // per stream 1MB: one clogged stream must not stall every other stream
+    // (4MB in the v1.9 draft only raised pending RSS; origin RTT is tiny)
     nghttp2_session_set_local_window_size(sess, NGHTTP2_FLAG_NONE, 0, 16 << 20);
     // non-blocking send: unsent bytes stay in out_buf, poll watches POLLOUT;
     // a slow reader cannot pin this loop (and every other stream on it)
@@ -1830,12 +2027,16 @@ static void serve_h2c(int fd) {
             if (out_off == out_buf.size()) {
                 out_buf.clear();
                 out_off = 0;
-                const uint8_t *out = nullptr;
-                ssize_t n = nghttp2_session_mem_send(sess, &out);
-                if (n < 0) return false;
-                if (n == 0) return true;
-                out_buf.assign(reinterpret_cast<const char *>(out),
-                               static_cast<size_t>(n));
+                // batch frames so one send() carries several
+                while (out_buf.size() < 65536) {
+                    const uint8_t *out = nullptr;
+                    ssize_t n = nghttp2_session_mem_send(sess, &out);
+                    if (n < 0) return false;
+                    if (n == 0) break;
+                    out_buf.append(reinterpret_cast<const char *>(out),
+                                   static_cast<size_t>(n));
+                }
+                if (out_buf.empty()) return true;
             }
             ssize_t w = send(fd, out_buf.data() + out_off,
                              out_buf.size() - out_off, MSG_NOSIGNAL);
@@ -1853,25 +2054,24 @@ static void serve_h2c(int fd) {
     std::vector<uint8_t> buf(65536);
     while (nghttp2_session_want_read(sess) ||
            nghttp2_session_want_write(sess) || out_off < out_buf.size()) {
-        bool pending = h2_drain_pending(sess, conn);
+        int64_t now = std::time(nullptr);
+        h2_drain_pending(sess, conn);
+        h2_housekeep(sess, conn, now);
         for (auto &[sid, st] : conn.streams)
             if (st->kind == H2Stream::GET_DOWN && !st->dead)
                 nghttp2_session_resume_data(sess, sid);
         if (!flush()) break;
-        // idle only when both directions are quiet: a long download
-        // has almost no uplink bytes and must not be cut at 180s
-        int64_t now = std::time(nullptr);
-        if (now - last_recv > 180 && now - last_send > 180) break;
-        // downlink/pending progress happens in queues, not on the socket:
-        // poll short while either is live so it is not stuck behind 200ms
-        bool has_down = false;
-        for (auto &[sid, st] : conn.streams)
-            if (st->kind == H2Stream::GET_DOWN && !st->dead) has_down = true;
-        pollfd p{fd, static_cast<short>(POLLIN |
-                                        (out_off < out_buf.size() ? POLLOUT : 0)),
-                 0};
-        int r = poll(&p, 1, (has_down || pending) ? 5 : 200);
+        // an idle tunnel (SSH, push) must survive: only drop a connection
+        // with no streams, or one whose peer stopped taking data
+        if (conn.streams.empty() && now - last_recv > 300) break;
+        if (out_off < out_buf.size() && now - last_send > 120) break;
+        pollfd ps[2] = {{fd, static_cast<short>(POLLIN |
+                             (out_off < out_buf.size() ? POLLOUT : 0)), 0},
+                        {conn.waker->fd, POLLIN, 0}};
+        int r = poll(ps, 2, 1000);
         if (r < 0 && errno == EINTR) continue;
+        if (r > 0 && ps[1].revents) conn.waker->clear();
+        pollfd &p = ps[0];
         if (r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
             ssize_t n = recv(fd, buf.data(), buf.size(), 0);
             if (n == 0) break;
@@ -1927,8 +2127,14 @@ static void handle_conn(int fd) {
         }
     }
     std::string initial;
+    bool reused = false;
     while (true) {
     HttpRequest req;
+    // CDNs pool origin connections; closing an idle one early causes 520s
+    if (reused && initial.empty()) {
+        pollfd p{fd, POLLIN, 0};
+        if (poll(&p, 1, 300 * 1000) <= 0) { close(fd); return; }
+    }
     if (!read_http_head(fd, req, initial)) { close(fd); return; }
     initial.clear();
     // host + path validation
@@ -1987,20 +2193,28 @@ static void handle_conn(int fd) {
         http_reply(fd, 200, "Content-Type: text/event-stream\r\n", true);
         timeval notv{0, 0};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &notv, sizeof(notv));
-        uint8_t buf[32768];
+        // size line + data + CRLF go out in one send (was 3 packets per chunk)
+        std::vector<uint8_t> buf(16 + 65536 + 2);
         while (true) {
-            size_t n = session->down.read_some(buf, sizeof(buf), 20000);
+            size_t n = session->down.read_some(buf.data() + 16, 65536, 1000);
             if (n == 0) {
-                // keepalive chunk check: closed?
                 if (session->down.drained()) break;
+                char c;  // notice a CDN/client that hung up an idle download
+                ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
+                    session->abort();
+                    break;
+                }
                 continue;
             }
-            char head[32];
+            char head[16];
             int hl = std::snprintf(head, sizeof(head), "%zx\r\n", n);
-            if (!send_all(fd, reinterpret_cast<uint8_t *>(head), hl) ||
-                !send_all(fd, buf, n) ||
-                !send_all(fd, reinterpret_cast<const uint8_t *>("\r\n"), 2))
+            std::memcpy(buf.data() + 16 - hl, head, hl);
+            std::memcpy(buf.data() + 16 + n, "\r\n", 2);
+            if (!send_all(fd, buf.data() + 16 - hl, hl + n + 2)) {
+                session->abort();
                 break;
+            }
         }
         send_all(fd, reinterpret_cast<const uint8_t *>("0\r\n\r\n"), 5);
         session->up.close();
@@ -2046,6 +2260,7 @@ static void handle_conn(int fd) {
             return;
         }
         initial = req.next;
+        reused = true;
         continue;  // packet-up keep-alive: next POST on same connection
     }
     http_reply(fd, 405);
@@ -2155,19 +2370,41 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "decryption 解析失败\n");
         return 1;
     }
-    int listen_fd = socket(AF_INET6, SOCK_STREAM, 0);
     int one = 1, zero = 0;
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    setsockopt(listen_fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
-    sockaddr_in6 addr{};
-    addr.sin6_family = AF_INET6;
-    addr.sin6_addr = in6addr_any;
-    addr.sin6_port = htons(static_cast<uint16_t>(CFG.port));
-    if (bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
-        listen(listen_fd, 512) != 0) {
+    // dual stack; fall back to IPv4 where IPv6 is disabled
+    auto listen_on = [&](int family) {
+        int fd = socket(family, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_storage ss{};
+        socklen_t len;
+        if (family == AF_INET6) {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+            auto *a = reinterpret_cast<sockaddr_in6 *>(&ss);
+            a->sin6_family = AF_INET6;
+            a->sin6_port = htons(static_cast<uint16_t>(CFG.port));
+            len = sizeof(*a);
+        } else {
+            auto *a = reinterpret_cast<sockaddr_in *>(&ss);
+            a->sin_family = AF_INET;
+            a->sin_port = htons(static_cast<uint16_t>(CFG.port));
+            len = sizeof(*a);
+        }
+        if (bind(fd, reinterpret_cast<sockaddr *>(&ss), len) != 0 || listen(fd, 1024) != 0) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    };
+    int listen_fd = listen_on(AF_INET6);
+    if (listen_fd < 0) listen_fd = listen_on(AF_INET);
+    if (listen_fd < 0) {
         std::perror("bind/listen");
         return 1;
     }
+#ifdef __GLIBC__
+    mallopt(M_ARENA_MAX, 2);  // many threads: cap per-thread heap arenas
+#endif
     std::printf("vless-xhttp-cpp listening on :%d path=%s enc=%s "
                 "(stream-up + packet-up, plaintext HTTP origin)\n",
                 CFG.port, CFG.path.c_str(), CFG.enc ? "on" : "off");
@@ -2175,7 +2412,11 @@ int main(int argc, char **argv) {
     std::thread(reaper).detach();
     while (true) {
         int fd = accept(listen_fd, nullptr, nullptr);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            if (errno != EINTR) usleep(50000);  // EMFILE: don't spin a core
+            continue;
+        }
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
         if (g_conns >= kMaxConns) { close(fd); continue; }
         int nodelay = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
